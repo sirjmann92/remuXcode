@@ -91,7 +91,7 @@ When hardware acceleration is active:
 |---------|-------------|---------|
 | **Pixel Format** | Output pixel format. `yuv420p10le` = 10-bit. Leave as-is unless you have a specific reason to change it. | `yuv420p10le` |
 | **Profile / Level** | H.265 profile and level for compatibility. `main10` / `5.1` covers most devices. | `main10` / `5.1` |
-| **VBV Max Rate** | Peak bitrate ceiling in kbps for HEVC encodes. This only caps momentary spikes for decoder compatibility — CRF still determines the actual file size, so a 4K-safe ceiling costs nothing at lower resolutions. The default is sized for 4K HDR/DV remux re-encodes. **Dolby Vision retention requires a non-zero value** (x265 refuses DV RPU encoding without VBV). | `40000` |
+| **VBV Max Rate** | Peak bitrate ceiling in kbps for HEVC encodes. CRF determines the file size; this only caps peaks. At 1080p, CRF 18 encodes almost never reach 40000, so the cap rarely matters. At 4K, grainy or complex films at CRF 18 average 30–40 Mbps, so their peaks *are* clipped. For 4K jobs use `80000` — the Custom Encode modal's **Use 4K recommendations** button sets it per job (see [Movies → Custom Encode](movies.md#custom-encode)). A higher ceiling costs nothing at lower resolutions, so raising this default is also reasonable. **Dolby Vision retention requires a non-zero value** (x265 refuses DV RPU encoding without VBV). | `40000` |
 | **VBV Buffer Size** | VBV buffer in kbps, used with VBV Max Rate. 2× the max rate is the standard ratio for file-based playback. | `80000` |
 
 ---

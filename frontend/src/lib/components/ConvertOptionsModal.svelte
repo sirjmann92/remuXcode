@@ -1,6 +1,7 @@
 <script lang="ts">
-import { convertFile } from '#lib/api.ts';
-import type { EncodeOptions, TargetResolution } from '#lib/types.ts';
+import { onMount } from 'svelte';
+import { convertFile, getConfig } from '#lib/api.ts';
+import type { ConfigSummary, EncodeOptions, TargetResolution } from '#lib/types.ts';
 
 interface Props {
   paths: string | string[];
@@ -18,7 +19,7 @@ const isBulk = $derived(pathArray.length > 1);
 
 type HdrMode = 'keep' | 'keep_dv' | 'strip';
 
-let targetResolution: TargetResolution = $state('1080p');
+let targetResolution = $state<TargetResolution>('1080p');
 let hdrMode = $state<HdrMode>('keep');
 let queuing = $state(false);
 let error = $state('');
@@ -27,6 +28,78 @@ let error = $state('');
 let crfOverride = $state('');
 let presetOverride = $state('');
 let vbvOverride = $state('');
+
+// Recommended VBV max for 4K software HEVC. The 40 Mbps default never binds at
+// 1080p, but grainy/complex 4K sources at CRF 18 average 30–40 Mbps, so their
+// peaks get clipped. CRF needs no 4K adjustment — keep the configured value.
+const VBV_4K_KBPS = 80000;
+
+// Configured defaults, shown as placeholders so a blank field is self-explanatory.
+let videoConfig = $state<ConfigSummary['video'] | null>(null);
+onMount(() => {
+  getConfig()
+    .then((c) => {
+      videoConfig = c.video;
+    })
+    .catch(() => {
+      // Non-fatal: placeholders fall back to "Default".
+    });
+});
+
+// DV retention always encodes with software x265, whatever hw_accel says.
+const encoder = $derived(hdrMode === 'keep_dv' ? 'libx265' : (videoConfig?.active_encoder ?? ''));
+const isSoftwareHevc = $derived(encoder === 'libx265');
+
+/** "18" when live action and anime agree, else "18 / 19" (live / anime). */
+function pair(live: string | number, anime: string | number): string {
+  return live === anime ? String(live) : `${live} / ${anime}`;
+}
+
+const defaults = $derived.by(() => {
+  const v = videoConfig;
+  if (!v || !encoder) return { quality: 'Default', preset: 'Default', vbv: 'Default' };
+  const vbv = isSoftwareHevc ? String(v.vbv_maxrate) : 'N/A';
+  if (encoder.endsWith('_qsv'))
+    return {
+      quality: pair(v.qsv_live_action_quality, v.qsv_anime_quality),
+      preset: v.qsv_preset,
+      vbv,
+    };
+  if (encoder.endsWith('_vaapi'))
+    return {
+      quality: pair(v.vaapi_live_action_quality, v.vaapi_anime_quality),
+      preset: 'N/A',
+      vbv,
+    };
+  if (encoder.endsWith('_nvenc'))
+    return {
+      quality: pair(v.nvenc_live_action_quality, v.nvenc_anime_quality),
+      preset: v.nvenc_preset,
+      vbv,
+    };
+  if (encoder === 'libsvtav1')
+    return {
+      quality: pair(v.av1_live_action_crf, v.av1_anime_crf),
+      preset: pair(v.av1_live_action_preset, v.av1_anime_preset),
+      vbv,
+    };
+  return {
+    quality: pair(v.live_action_crf, v.anime_crf),
+    preset: pair(v.live_action_preset, v.anime_preset),
+    vbv,
+  };
+});
+
+// Only offer the 4K fill when output stays at source resolution (a 4K source
+// downscaled to 1080p fits the default cap) and it would actually raise the
+// cap (0 = uncapped).
+const show4kHint = $derived(
+  targetResolution === 'original' &&
+    isSoftwareHevc &&
+    videoConfig !== null &&
+    videoConfig.vbv_maxrate !== 0 &&
+    videoConfig.vbv_maxrate < VBV_4K_KBPS,
+);
 
 const stripHdr = $derived(hdrMode === 'strip');
 const retainDv = $derived(hdrMode === 'keep_dv');
@@ -177,14 +250,27 @@ async function handleQueue() {
 
     <!-- Encoding overrides -->
     <div class="mb-5">
-      <div class="text-sm font-medium mb-2">Encoding Overrides <span class="text-xs font-normal text-base-content/75">(optional)</span></div>
+      <div class="flex items-center justify-between mb-2">
+        <div class="text-sm font-medium">Encoding Overrides <span class="text-xs font-normal text-base-content/75">(optional)</span></div>
+        {#if show4kHint}
+          <button
+            type="button"
+            class="btn btn-xs btn-ghost border border-base-300"
+            title="Sets VBV Max to {VBV_4K_KBPS} kbps. Quality and preset stay at your defaults."
+            onclick={() => (vbvOverride = String(VBV_4K_KBPS))}
+          >
+            Use 4K recommendations
+          </button>
+        {/if}
+      </div>
       <div class="grid grid-cols-3 gap-2">
         <label class="form-control">
           <span class="label-text text-xs mb-1">Quality / CRF</span>
           <input
             type="number"
             class="input input-sm input-bordered w-full"
-            placeholder="Default"
+            placeholder={defaults.quality}
+            title="Default: {defaults.quality} (live action / anime when they differ)"
             bind:value={crfOverride}
           />
         </label>
@@ -193,7 +279,8 @@ async function handleQueue() {
           <input
             type="text"
             class="input input-sm input-bordered w-full"
-            placeholder="Default"
+            placeholder={defaults.preset}
+            title="Default: {defaults.preset} (live action / anime when they differ)"
             bind:value={presetOverride}
           />
         </label>
@@ -202,12 +289,16 @@ async function handleQueue() {
           <input
             type="number"
             class="input input-sm input-bordered w-full"
-            placeholder="Default"
+            placeholder={defaults.vbv}
+            title="Default: {defaults.vbv} kbps. Software HEVC only."
             bind:value={vbvOverride}
           />
         </label>
       </div>
-      <p class="text-xs text-base-content/85 mt-1">Leave blank to use your configured defaults. VBV applies to software HEVC only — enter <code>0</code> to disable the cap entirely for this job.</p>
+      <p class="text-xs text-base-content/85 mt-1">Leave blank to use your configured defaults (shown greyed; "live / anime" when they differ). VBV applies to software HEVC only — enter <code>0</code> to disable the cap entirely for this job.</p>
+      {#if show4kHint}
+        <p class="text-xs text-base-content/85 mt-1"><span class="font-medium">4K:</span> your {videoConfig?.vbv_maxrate} kbps VBV cap can clip grainy or complex 4K scenes — use {VBV_4K_KBPS}. Keep CRF at your default; it already scales with resolution.</p>
+      {/if}
     </div>
 
     <!-- Summary -->

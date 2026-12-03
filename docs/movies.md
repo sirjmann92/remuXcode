@@ -92,7 +92,8 @@ The **Custom Encode** button (in the detail panel and the Analyze modal) queues 
   - **Quality / CRF** — overrides the configured CRF (software HEVC/AV1) or quality value (QSV/VAAPI/NVENC)
   - **Preset** — overrides the configured encoder preset (format depends on the active encoder — e.g. `medium` for x265/QSV/NVENC, an integer 0–13 for SVT-AV1)
   - **VBV Max (kbps)** — overrides the VBV max bitrate; software HEVC only. Buffer size follows the standard 2× ratio automatically. Enter `0` to disable the VBV cap entirely for this job (CRF-only)
-  - Leave any of these blank to use your configured default for that field
+  - Leave any of these blank to use your configured default for that field. The greyed placeholder in each field shows that default for the encoder the job will actually use (`18 / 19` means live action / anime, when the two differ; `N/A` means the field does not apply to that encoder)
+  - **Use 4K recommendations** — shown when the target is Original, the job will use software HEVC, and your VBV Max Rate is below 80000. One click sets **VBV Max** to `80000` and leaves quality and preset at your defaults. Why only VBV: CRF already scales with resolution, so your 1080p CRF gives the same perceived quality at 4K; but grainy or complex 4K sources at CRF 18 average 30–40 Mbps, so a 40 Mbps cap clips their peaks — exactly the scenes where grain turns to smear on a large screen
 
 Jobs queued this way show a **Custom Encode** badge on the Jobs page listing the chosen options.
 
