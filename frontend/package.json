@@ -16,15 +16,15 @@
     "lint:fix": "cd .. && biome check frontend --write"
   },
   "dependencies": {
-    "daisyui": "^5.8.2"
+    "daisyui": "^5.8.3"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
+    "@biomejs/biome": "2.6.9",
     "@sveltejs/adapter-static": "^4.0.1",
     "@sveltejs/kit": "^3.4.1",
     "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tailwindcss/vite": "^4.3.5",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "svelte": "^5.59.2",
     "svelte-check": "^4.7.8",
     "tailwindcss": "^4.3.1",
