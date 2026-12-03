@@ -194,6 +194,8 @@ export interface ConfigSummary {
     profile: string;
     pix_fmt: string;
     hw_accel: string;
+    /** Encoder a job would use now: hw_accel resolved against probed caps. */
+    active_encoder: string;
     qsv_anime_quality: number;
     qsv_live_action_quality: number;
     qsv_preset: string;

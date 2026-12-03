@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend import core
 from backend.auth import get_api_key, regenerate_api_key
+from backend.utils.hwaccel import resolve_encoder
 
 logger = logging.getLogger("remuxcode")
 
@@ -57,6 +58,10 @@ async def get_config_summary() -> dict[str, Any]:
             "profile": cfg.video.profile,
             "pix_fmt": cfg.video.pix_fmt,
             "hw_accel": cfg.video.hw_accel,
+            # The encoder a job would actually use right now (hw_accel resolved
+            # against the startup probe, with software fallback). Lets the UI
+            # show defaults for the right encoder without duplicating the logic.
+            "active_encoder": resolve_encoder(cfg.video.codec, cfg.video.hw_accel),
             "qsv_anime_quality": cfg.video.qsv_anime_quality,
             "qsv_live_action_quality": cfg.video.qsv_live_action_quality,
             "qsv_preset": cfg.video.qsv_preset,
