@@ -255,7 +255,7 @@ async function handleQueue() {
         {#if show4kHint}
           <button
             type="button"
-            class="btn btn-xs btn-ghost border border-base-300"
+            class="btn btn-xs btn-soft btn-primary"
             title="Sets VBV Max to {VBV_4K_KBPS} kbps. Quality and preset stay at your defaults."
             onclick={() => (vbvOverride = String(VBV_4K_KBPS))}
           >
