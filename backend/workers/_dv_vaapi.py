@@ -19,21 +19,27 @@ original file is never touched.
 NAL units in the stream but writes no ``dvcC`` configuration record, so players
 do not enable Dolby Vision.  ``mkvmerge`` writes the record.
 
-Only Profile 8 sources are supported.  The encode keeps one output frame per
-decoded frame (``-fps_mode passthrough``) and relies on the decoder returning
-every source frame; a decoder that skips frames makes stage 3 abort rather than
-shift the RPUs.
+Only Profile 8.1 sources (HDR10 compatibility ID 1) are supported. VFR is
+rejected by checking demuxed packet PTS against the declared cadence with a
+one-time-base-tick quantization allowance; missing PTS is an error. This avoids
+a full-frame decode pass for the CFR gate. The encode keeps one output frame
+per decoded frame (fps_mode passthrough); a decoder that skips frames makes
+stage 3 abort rather than shift the RPUs.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 import filecmp
+from fractions import Fraction
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -67,10 +73,10 @@ def preflight_error(
     profile: str,
 ) -> str | None:
     """Return why the VA-API Dolby Vision path cannot run, or None if it can."""
-    if video.dv_profile != 8:
+    if video.dv_profile != 8 or video.dv_bl_signal_compatibility_id != 1:
         return (
-            "Dolby Vision retention on VA-API supports Profile 8 sources only "
-            f"(source is Profile {video.dv_profile if video.dv_profile is not None else '?'})"
+            "Dolby Vision VA-API currently supports Profile 8.1 only "
+            "(HDR10 base-layer compatibility ID 1)"
         )
     if encode_options and encode_options.get("strip_hdr"):
         return "Dolby Vision retention cannot be combined with SDR tone-mapping"
@@ -185,9 +191,62 @@ def run_tool_pipeline(
             stderr_file.close()
 
 
-def count_video_packets(path: Path) -> int:
+def _capture_process(
+    cmd: list[str],
+    *,
+    timeout: float,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+    detail_callback: Callable[[str], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Capture a finite diagnostic command while remaining cancellable and heartbeating."""
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+        )
+    except OSError as exc:
+        raise DVVaapiError(f"cannot start {cmd[0]}: {exc}") from exc
+    start = time.monotonic()
+    last_pulse = start
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise CancelledError("Job cancelled by user")
+            try:
+                stdout, stderr = proc.communicate(timeout=1)
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                elapsed = time.monotonic() - start
+                if elapsed >= timeout:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
+                    raise DVVaapiError(f"{cmd[0]} timed out") from None
+                if elapsed - (last_pulse - start) >= 10:
+                    last_pulse = time.monotonic()
+                    if progress_callback:
+                        progress_callback(99.0)
+                    if detail_callback:
+                        detail_callback(f"verifying media ({int(elapsed // 60)} min)")
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+
+
+def count_video_packets(
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+    detail_callback: Callable[[str], None] | None = None,
+) -> int:
     """Count video packets (access units for raw HEVC) without decoding."""
-    proc = subprocess.run(  # noqa: S603
+    proc = _capture_process(
         [
             "ffprobe",
             "-v",
@@ -201,10 +260,10 @@ def count_video_packets(path: Path) -> int:
             "csv=p=0",
             str(path),
         ],
-        capture_output=True,
-        text=True,
         timeout=3600,
-        check=False,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
     )
     match = re.search(r"\d+", proc.stdout or "")
     if proc.returncode != 0 or not match:
@@ -214,9 +273,15 @@ def count_video_packets(path: Path) -> int:
     return int(match.group())
 
 
-def first_frame_hdr_sei(path: str) -> dict[str, str]:
+def first_frame_hdr_sei(
+    path: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+    detail_callback: Callable[[str], None] | None = None,
+) -> dict[str, str] | None:
     """Return the static HDR10 SEI (mastering display / content light) of frame 1."""
-    proc = subprocess.run(  # noqa: S603
+    proc = _capture_process(
         [
             "ffprobe",
             "-v",
@@ -232,16 +297,18 @@ def first_frame_hdr_sei(path: str) -> dict[str, str]:
             "json",
             path,
         ],
-        capture_output=True,
-        text=True,
         timeout=600,
-        check=False,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
     )
-    result: dict[str, str] = {}
+    if proc.returncode != 0:
+        return None
     try:
         frames = json.loads(proc.stdout or "{}").get("frames") or []
     except ValueError:
-        return result
+        return None
+    result: dict[str, str] = {}
     for side in (frames[0].get("side_data_list") or []) if frames else []:
         kind = side.get("side_data_type")
         if kind in ("Mastering display metadata", "Content light level metadata"):
@@ -251,24 +318,100 @@ def first_frame_hdr_sei(path: str) -> dict[str, str]:
     return result
 
 
-def source_video_start_ms(input_file: str) -> int:
+def source_video_start_ms(
+    input_file: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+    detail_callback: Callable[[str], None] | None = None,
+) -> int:
     """Start offset (ms) of the source video track, to keep A/V sync at mux."""
-    proc = subprocess.run(  # noqa: S603
+    proc = _capture_process(
         ["mkvmerge", "-J", input_file],
-        capture_output=True,
-        text=True,
         timeout=300,
-        check=False,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
     )
+    if proc.returncode != 0:
+        raise DVVaapiError(f"mkvmerge source inspection failed: {(proc.stderr or '')[-300:]}")
     try:
         tracks = json.loads(proc.stdout or "{}").get("tracks") or []
-    except ValueError:
-        return 0
+    except ValueError as exc:
+        raise DVVaapiError("cannot parse mkvmerge source inspection") from exc
     for track in tracks:
         if track.get("type") == "video":
             ns = (track.get("properties") or {}).get("minimum_timestamp") or 0
             return round(int(ns) / 1_000_000)
     return 0
+
+
+def source_is_cfr(
+    path: str,
+    *,
+    cancel_event: threading.Event | None,
+    progress_callback: Callable[[float], None] | None,
+    detail_callback: Callable[[str], None] | None,
+) -> bool:
+    """Check packet PTS cadence without decoding, allowing one source time-base tick."""
+    result = _capture_process(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_streams",
+            "-show_packets",
+            "-show_entries",
+            "stream=avg_frame_rate,time_base:packet=pts",
+            "-of",
+            "json",
+            path,
+        ],
+        timeout=_STAGE_DEADLINE_SECS,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    )
+    if result.returncode != 0:
+        raise DVVaapiError(f"ffprobe packet timestamp check failed: {(result.stderr or '')[-300:]}")
+    try:
+        data = json.loads(result.stdout or "{}")
+        stream = (data.get("streams") or [])[0]
+        time_base = Fraction(stream["time_base"])
+        frame_rate = Fraction(stream["avg_frame_rate"])
+        packets = data.get("packets") or []
+    except (ValueError, KeyError, IndexError, ZeroDivisionError, TypeError) as exc:
+        raise DVVaapiError("cannot determine source packet PTS time base/frame rate") from exc
+    if time_base <= 0 or frame_rate <= 0 or len(packets) < 2:
+        raise DVVaapiError("source packet PTS or declared average frame rate is unavailable")
+    pts: list[int] = []
+    for packet in packets:
+        value = packet.get("pts")
+        if value is None or value == "N/A":
+            raise DVVaapiError(
+                "source video packet is missing PTS; refusing Dolby Vision RPU remapping"
+            )
+        try:
+            pts.append(int(value))
+        except (ValueError, TypeError) as exc:
+            raise DVVaapiError("source video packet has an invalid PTS") from exc
+    pts.sort()
+    if any(right <= left for left, right in zip(pts, pts[1:], strict=False)):
+        return False
+    expected_interval = 1 / frame_rate
+    tick = time_base
+    if not all(
+        abs((right - left) * time_base - expected_interval) <= tick
+        for left, right in zip(pts, pts[1:], strict=False)
+    ):
+        return False
+    # Anchor at the first PTS: repeated per-frame quantization bias must not accumulate.
+    return all(
+        abs((timestamp - pts[0]) * time_base - index * expected_interval) <= tick
+        for index, timestamp in enumerate(pts)
+    )
 
 
 def verify_output(
@@ -278,9 +421,21 @@ def verify_output(
     src_video: VideoStream,
     src_info: MediaInfo,
     rpu_frames: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+    detail_callback: Callable[[str], None] | None = None,
+    mux_title: str | None = None,
 ) -> None:
     """Structural checks on the muxed file; raises ``DVVaapiError`` on any mismatch."""
-    out_info = ffprobe.get_file_info(str(temp_file))
+    try:
+        out_info = ffprobe.get_file_info_cancellable(
+            str(temp_file),
+            cancel_event,
+            heartbeat=(lambda: progress_callback(99.0)) if progress_callback else None,
+        )
+    except InterruptedError as exc:
+        raise CancelledError("Job cancelled by user") from exc
     out_video = out_info.primary_video if out_info else None
     if out_info is None or out_video is None:
         raise DVVaapiError("cannot analyse the muxed file")
@@ -293,8 +448,14 @@ def verify_output(
             f"resolution {out_video.width}x{out_video.height} != "
             f"{src_video.width}x{src_video.height}"
         )
-    if not out_video.is_dolby_vision or out_video.dv_profile != 8:
-        problems.append("Dolby Vision Profile 8 configuration record missing")
+    if (
+        not out_video.is_dolby_vision
+        or out_video.dv_profile != 8
+        or out_video.dv_bl_signal_compatibility_id != 1
+    ):
+        problems.append(
+            "Dolby Vision Profile 8.1 configuration record (compatibility ID 1) missing"
+        )
     if (out_video.color_trc, out_video.color_primaries) != (
         src_video.color_trc,
         src_video.color_primaries,
@@ -303,26 +464,77 @@ def verify_output(
             f"colour signalling {out_video.color_primaries}/{out_video.color_trc} != "
             f"{src_video.color_primaries}/{src_video.color_trc}"
         )
+    try:
+        if Fraction(out_video.frame_rate) != Fraction(src_video.frame_rate):
+            problems.append(f"frame rate {out_video.frame_rate} != {src_video.frame_rate}")
+    except (ValueError, ZeroDivisionError):
+        problems.append("cannot verify output frame rate")
     if abs(out_info.duration - src_info.duration) > 1.0:
         problems.append(f"duration {out_info.duration:.2f}s != {src_info.duration:.2f}s")
 
     def _signature(streams: list) -> list[tuple]:
-        return [(s.codec_name, getattr(s, "language", None)) for s in streams]
+        return [
+            (
+                s.codec_name,
+                getattr(s, "language", None),
+                getattr(s, "title", None),
+                getattr(s, "is_default", None),
+                getattr(s, "is_forced", None),
+                getattr(s, "is_hearing_impaired", None),
+                getattr(s, "is_commentary", None),
+                getattr(s, "channels", None),
+                getattr(s, "channel_layout", None),
+            )
+            for s in streams
+        ]
 
     if _signature(out_info.audio_streams) != _signature(src_info.audio_streams):
         problems.append("audio tracks differ from the source")
     if _signature(out_info.subtitle_streams) != _signature(src_info.subtitle_streams):
         problems.append("subtitle tracks differ from the source")
-    if len(out_info.attachment_streams) != len(src_info.attachment_streams):
-        problems.append("attachments differ from the source")
-    if len(out_info.chapters) != len(src_info.chapters):
-        problems.append(f"chapters {len(out_info.chapters)} != {len(src_info.chapters)}")
 
-    src_sei = first_frame_hdr_sei(input_file)
-    if src_sei and src_sei != first_frame_hdr_sei(str(temp_file)):
+    def attachment_sig(streams: list) -> list[tuple[str, str | None, str | None]]:
+        return sorted((a.codec_name, a.filename, a.mimetype) for a in streams)
+
+    if attachment_sig(out_info.attachment_streams) != attachment_sig(src_info.attachment_streams):
+        problems.append("attachments differ from the source")
+    if out_info.chapters != src_info.chapters:
+        problems.append("chapters or chapter metadata differ from the source")
+    regenerated_tags = {"ENCODER", "ENCODER_SETTINGS", "MUXING_APP", "WRITING_APP"}
+
+    def user_format_tags(tags: dict[str, str]) -> dict[str, str]:
+        return {
+            key.upper(): value
+            for key, value in tags.items()
+            if key.upper() not in regenerated_tags and not (mux_title and key.upper() == "TITLE")
+        }
+
+    if user_format_tags(out_info.format_tags) != user_format_tags(src_info.format_tags):
+        problems.append("container user metadata differs from the source")
+
+    src_sei = first_frame_hdr_sei(
+        input_file,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    )
+    out_sei = first_frame_hdr_sei(
+        str(temp_file),
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    )
+    if src_sei is None or out_sei is None:
+        problems.append("cannot determine HDR10 static metadata (ffprobe failure)")
+    elif src_sei != out_sei:
         problems.append("HDR10 static metadata (mastering display / MaxCLL) not preserved")
 
-    packets = count_video_packets(temp_file)
+    packets = count_video_packets(
+        temp_file,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    )
     if packets != rpu_frames:
         problems.append(f"{packets} video packets vs {rpu_frames} RPUs")
 
@@ -432,12 +644,12 @@ def run_pipeline(
         0.0,
         rpu_path,
     )
-    summary = subprocess.run(  # noqa: S603
+    summary = _capture_process(
         ["dovi_tool", "info", "-i", str(rpu_path), "-s"],
-        capture_output=True,
-        text=True,
         timeout=600,
-        check=False,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
     )
     summary_text = (summary.stdout or "") + (summary.stderr or "")
     frames_match = re.search(r"Frames:\s*(\d+)", summary_text)
@@ -447,6 +659,13 @@ def run_pipeline(
             f"cannot read the extracted RPU summary: {(summary.stderr or '').strip()[-300:]}"
         )
     rpu_frames = int(frames_match.group(1))
+    if not source_is_cfr(
+        input_file,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    ):
+        raise DVVaapiError("Dolby Vision VA-API currently rejects variable-frame-rate sources")
     if int(profile_match.group(1)) != 8 or rpu_frames <= 0:
         raise DVVaapiError(
             f"unexpected RPU data (profile {profile_match.group(1)}, {rpu_frames} frames)"
@@ -476,7 +695,12 @@ def run_pipeline(
 
     # 3. Frame/RPU association gate — before anything is injected.
     _step(3, "checking RPU count against encoded frames")
-    enc_frames = count_video_packets(enc_path)
+    enc_frames = count_video_packets(
+        enc_path,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    )
     if enc_frames != rpu_frames:
         raise DVVaapiError(
             f"frame/RPU mismatch: {enc_frames} encoded frames vs {rpu_frames} RPUs — "
@@ -509,7 +733,12 @@ def run_pipeline(
     if title:
         mux_cmd += ["--title", title]
     mux_cmd += ["--default-duration", f"0:{video.frame_rate}p"]
-    start_ms = source_video_start_ms(input_file)
+    start_ms = source_video_start_ms(
+        input_file,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    )
     if start_ms:
         mux_cmd += ["--sync", f"0:{start_ms}"]
     mux_cmd += [str(dv_path), "--no-video", input_file]
@@ -518,7 +747,18 @@ def run_pipeline(
 
     # 6-7. Verify the muxed file before it may replace the original.
     _step(6, "verifying streams, HDR10 metadata and DV configuration")
-    verify_output(ffprobe, input_file, temp_file, video, info, rpu_frames)
+    verify_output(
+        ffprobe,
+        input_file,
+        temp_file,
+        video,
+        info,
+        rpu_frames,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+        mux_title=title,
+    )
     check_path = work / "output.rpu.bin"
     _run(
         _rpu_stage(str(temp_file), check_path),

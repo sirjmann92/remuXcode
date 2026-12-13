@@ -87,7 +87,7 @@ The **Custom Encode** button (in the detail panel and the Analyze modal) queues 
   - **Keep HDR** — HDR10 metadata is preserved; Dolby Vision RPU is stripped (HDR10 base layer kept)
   - **Keep HDR + DV** — re-encodes Dolby Vision sources while retaining DV as **Profile 8.1** with HDR10 fallback, and locks resolution to Original. Requires a DV source and either:
     - **software HEVC (libx265)** — handles Profile 7 remuxes too: their RPUs are converted with `dovi_tool` before the encode; or
-    - **VAAPI HEVC** (`hevc_vaapi`, the Hardware Accelerator set to `vaapi`) — **Profile 8 sources only**; Profile 5 and 7 sources are rejected before any work starts. The GPU encoder cannot carry the per-frame Dolby Vision metadata (RPUs), so the job extracts them from the source, encodes the video on the GPU, re-injects them with `dovi_tool` and muxes the result with the original audio, subtitles, chapters and attachments using `mkvmerge`. See *Dolby Vision on VAAPI* below
+    - **VAAPI HEVC** (`hevc_vaapi`, the Hardware Accelerator set to `vaapi`) — **Profile 8.1 sources only**; Profile 5 and 7 sources are rejected before any work starts. The GPU encoder cannot carry the per-frame Dolby Vision metadata (RPUs), so the job extracts them from the source, encodes the video on the GPU, re-injects them with `dovi_tool` and muxes the result with the original audio, subtitles, chapters and attachments using `mkvmerge`. See *Dolby Vision on VAAPI* below
 
     Other hardware encoders (QSV, NVENC) cannot retain Dolby Vision; such a job fails with an explanatory error
   - **Strip to SDR** — tone-maps HDR (including DV) to BT.709 SDR
@@ -110,14 +110,14 @@ With the Hardware Accelerator set to `vaapi`, **Keep HDR + DV** runs a multi-sta
 3. Compare the number of encoded frames with the number of RPUs — a mismatch aborts the job before anything is injected
 4. Re-inject the RPUs into the encoded stream
 5. Mux with the original audio, subtitles, chapters, attachments and tags (`mkvmerge`)
-6. Verify the result — codec, 10-bit, resolution, Dolby Vision Profile 8 record, colour signalling, duration, audio and subtitle tracks (codec and language), attachments, chapters, and the HDR10 static metadata (mastering display, MaxCLL/MaxFALL) must all match the source
+6. Verify the result — codec, 10-bit, resolution, Dolby Vision Profile 8.1 (HDR10 compatibility ID 1) record, colour signalling, duration, audio and subtitle tracks (codec and language), attachments, chapters, and the HDR10 static metadata (mastering display, MaxCLL/MaxFALL) must all match the source
 7. Read the RPUs back from the muxed file and compare them byte for byte with the source RPUs
 
 Only a file that passes every check replaces the original, through the usual safe replace. If any stage fails the job is marked failed, the temporary files are removed and the original is left untouched.
 
 Things to know:
 
-- **Profile 8 only.** Profile 5 and Profile 7 sources are rejected; use software HEVC for Profile 7 remuxes.
+- **Profile 8.1 only.** Profile 5 and Profile 7 sources are rejected; use software HEVC for Profile 7 remuxes.
 - **Slower than a plain encode.** The source is read for the RPU extraction and again for the encode, and the muxed file is read back to verify it. The temp directory needs free space of at least the source file size.
 - **The decoder must return every source frame.** If it skips frames (damaged data, for example) the frame/RPU check in stage 3 stops the job instead of shifting the metadata. This can only be detected after the GPU encode.
 - **Hardware encoder quality.** `hevc_vaapi` has no film-grain or psychovisual tools, so very fine grain is softened compared with software x265 at similar file sizes. Compare a short sample before converting a library.
@@ -196,3 +196,6 @@ A confirmation dialog appears before the refresh is sent. The operation runs asy
 ## Auto-Refresh
 
 The Movies page automatically re-fetches data when a running job completes, so job status badges update without a manual reload.
+
+
+**Timing and verification limits:** VA-API processing checks demuxed video packet PTS in presentation order against the declared average cadence, using the stream time base (one tick of quantization tolerance); it rejects variable-frame-rate input and missing PTS. This check demuxes packets and does not decode all frames. Matching frame and RPU counts plus a byte-identical RPU round trip are necessary integrity checks, but do not independently prove temporal association of every RPU with the same semantic source frame. The pipeline preserves decoded presentation order; this is a documented limitation, not a pixel-identity guarantee. HDR10 static metadata absence is distinct from an ffprobe error; probe errors fail the job. User container tags are compared, except technical muxer tags and the title when the job explicitly sets a replacement title. Cancellation is polled during diagnostic subprocess checks.

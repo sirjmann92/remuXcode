@@ -73,7 +73,7 @@ cat config/.api_key
 | **Hardware Accelerator** | `none` (software), `qsv` (Intel Quick Sync), `vaapi` (Intel or AMD VAAPI), or `nvenc` (NVIDIA). Auto-detected at startup — each QSV and VAAPI encoder is test-encoded on the GPU with a 10-bit frame (the default output), and only those that pass are offered; NVENC is offered when an NVIDIA GPU is present. Encoders the GPU cannot do fall back to software: e.g. older AMD APUs (Vega/Lucienne) encode HEVC via VAAPI but not AV1, so AV1 there uses SVT-AV1. A GPU that encodes only 8-bit HEVC (e.g. AMD Polaris, Intel Skylake) is not offered for hardware HEVC, because default jobs would fail on it. |
 
 When hardware acceleration is active:
-- Dolby Vision retention (Custom Encode → **Keep HDR + DV**) is supported on `vaapi` for Profile 8 sources, and on software HEVC for Profile 7/8; QSV and NVENC cannot retain it — see [Custom Encode](movies.md#custom-encode)
+- Dolby Vision retention (Custom Encode → **Keep HDR + DV**) is supported on `vaapi` for Profile 8.1 sources (HDR10 compatibility ID 1), and on software HEVC for Profile 7/8; QSV and NVENC cannot retain it — see [Custom Encode](movies.md#custom-encode)
 - Encoding quality is controlled by a **Quality** value (similar to CRF) per accelerator
 - The **Preset** setting (for QSV: `medium`) controls encoding speed
 - Software fallback (`libx265`/`libsvtav1`) is used automatically if the GPU is unavailable

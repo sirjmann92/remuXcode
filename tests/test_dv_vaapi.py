@@ -56,6 +56,7 @@ def _video(**overrides) -> VideoStream:
         "color_space": "bt2020nc",
         "is_dolby_vision": True,
         "dv_profile": 8,
+        "dv_bl_signal_compatibility_id": 1,
     }
     fields.update(overrides)
     return VideoStream(**fields)
@@ -150,7 +151,7 @@ def test_preflight_rejects_everything_but_profile_8(tools_present, dv_profile):
     """Profile 5/7 (and DV detected only by codec tag) are rejected, not silently mishandled."""
     error = _preflight(_video(dv_profile=dv_profile))
     assert error is not None
-    assert "Profile 8 sources only" in error
+    assert "Profile 8.1 only" in error
 
 
 def test_preflight_rejects_tone_mapping(tools_present):
@@ -325,14 +326,14 @@ def _completed(stdout: str = "", returncode: int = 0, stderr: str = ""):
 
 def test_count_video_packets_parses_ffprobe_output(monkeypatch, tmp_path):
     """The ffprobe csv output (with its trailing comma) is parsed to an int."""
-    monkeypatch.setattr(_dv_vaapi.subprocess, "run", lambda *a, **k: _completed("198842,\n"))
+    monkeypatch.setattr(_dv_vaapi, "_capture_process", lambda *a, **k: _completed("198842,\n"))
     assert _dv_vaapi.count_video_packets(tmp_path / "x.hevc") == 198842
 
 
 def test_count_video_packets_fails_loudly(monkeypatch, tmp_path):
     """An ffprobe failure raises instead of returning a bogus count."""
     monkeypatch.setattr(
-        _dv_vaapi.subprocess, "run", lambda *a, **k: _completed("", 1, "no such file")
+        _dv_vaapi, "_capture_process", lambda *a, **k: _completed("", 1, "no such file")
     )
     with pytest.raises(DVVaapiError, match="cannot count video packets"):
         _dv_vaapi.count_video_packets(tmp_path / "x.hevc")
@@ -346,7 +347,7 @@ def test_first_frame_hdr_sei_keeps_only_static_hdr_blocks(monkeypatch):
         '{"side_data_type": "Content light level metadata", "max_content": 500},'
         '{"side_data_type": "Dolby Vision RPU Data", "x": 1}]}]}'
     )
-    monkeypatch.setattr(_dv_vaapi.subprocess, "run", lambda *a, **k: _completed(payload))
+    monkeypatch.setattr(_dv_vaapi, "_capture_process", lambda *a, **k: _completed(payload))
     sei = _dv_vaapi.first_frame_hdr_sei("x.mkv")
     assert sei == {
         "Mastering display metadata:max_luminance": "40000000/10000",
@@ -356,8 +357,8 @@ def test_first_frame_hdr_sei_keeps_only_static_hdr_blocks(monkeypatch):
 
 def test_first_frame_hdr_sei_tolerates_garbage(monkeypatch):
     """Unparsable ffprobe output yields an empty mapping, not an exception."""
-    monkeypatch.setattr(_dv_vaapi.subprocess, "run", lambda *a, **k: _completed("not json"))
-    assert _dv_vaapi.first_frame_hdr_sei("x.mkv") == {}
+    monkeypatch.setattr(_dv_vaapi, "_capture_process", lambda *a, **k: _completed("not json"))
+    assert _dv_vaapi.first_frame_hdr_sei("x.mkv") is None
 
 
 @pytest.mark.parametrize(
@@ -373,7 +374,7 @@ def test_source_video_start_offset(monkeypatch, tracks, expected):
     import json
 
     monkeypatch.setattr(
-        _dv_vaapi.subprocess, "run", lambda *a, **k: _completed(json.dumps({"tracks": tracks}))
+        _dv_vaapi, "_capture_process", lambda *a, **k: _completed(json.dumps({"tracks": tracks}))
     )
     assert _dv_vaapi.source_video_start_ms("x.mkv") == expected
 
@@ -394,12 +395,14 @@ def verify_env(monkeypatch, tmp_path):
     monkeypatch.setattr(
         _dv_vaapi,
         "first_frame_hdr_sei",
-        lambda path: sei["out"] if "out" in path else sei["src"],
+        lambda path, **kwargs: sei["out"] if "out" in path else sei["src"],
     )
-    monkeypatch.setattr(_dv_vaapi, "count_video_packets", lambda path: packets["n"])
-    ffprobe = SimpleNamespace(get_file_info=lambda path: out["info"])
+    monkeypatch.setattr(_dv_vaapi, "count_video_packets", lambda path, **kwargs: packets["n"])
+    ffprobe = SimpleNamespace(
+        get_file_info_cancellable=lambda path, cancel, heartbeat=None: out["info"]
+    )
 
-    def verify(rpu_frames=100):
+    def verify(rpu_frames=100, mux_title=None):
         _dv_vaapi.verify_output(
             ffprobe,
             str(tmp_path / "src.mkv"),
@@ -407,9 +410,12 @@ def verify_env(monkeypatch, tmp_path):
             src_info.primary_video,
             src_info,
             rpu_frames,
+            mux_title=mux_title,
         )
 
-    return SimpleNamespace(verify=verify, out=out, sei=sei, packets=packets, tmp=tmp_path)
+    return SimpleNamespace(
+        verify=verify, out=out, src_info=src_info, sei=sei, packets=packets, tmp=tmp_path
+    )
 
 
 def test_verify_accepts_a_faithful_output(verify_env):
@@ -500,13 +506,16 @@ class _Pipeline:
         self.tmp = tmp_path
 
         monkeypatch.setattr(_dv_vaapi, "run_tool_pipeline", self._run_tool)
+        monkeypatch.setattr(_dv_vaapi, "source_is_cfr", lambda *a, **k: True)
         monkeypatch.setattr(_dv_vaapi, "run_ffmpeg_with_progress", self._encode)
-        monkeypatch.setattr(_dv_vaapi, "count_video_packets", self._count)
-        monkeypatch.setattr(_dv_vaapi, "verify_output", self._verify)
-        monkeypatch.setattr(_dv_vaapi, "source_video_start_ms", lambda f: self.start_ms)
         monkeypatch.setattr(
-            _dv_vaapi.subprocess,
-            "run",
+            _dv_vaapi, "count_video_packets", lambda path, **kwargs: self._count(path)
+        )
+        monkeypatch.setattr(_dv_vaapi, "verify_output", self._verify)
+        monkeypatch.setattr(_dv_vaapi, "source_video_start_ms", lambda f, **kwargs: self.start_ms)
+        monkeypatch.setattr(
+            _dv_vaapi,
+            "_capture_process",
             lambda *a, **k: _completed(self.rpu_info),
         )
         monkeypatch.setattr(
@@ -751,7 +760,7 @@ def test_convert_rejects_other_dv_profiles_before_any_work(tmp_path, monkeypatch
         run_pipeline=must_not_run,
     )
     assert not result.success
-    assert "Profile 8 sources only" in (result.error or "")
+    assert "Profile 8.1 only" in (result.error or "")
     assert source.read_bytes() == b"ORIGINAL"
     assert not (tmp_path / "temp-root").exists()
 
@@ -802,3 +811,234 @@ def test_convert_still_rejects_retain_dv_on_other_hardware_encoders(
     assert not result.success
     assert "software (libx265) or VA-API" in (result.error or "")
     assert source.read_bytes() == b"ORIGINAL"
+
+
+def test_preflight_rejects_profile_8_without_hdr10_compatibility(tools_present):
+    """Only Profile 8.1 (compatibility ID 1) is accepted."""
+    error = _preflight(_video(dv_bl_signal_compatibility_id=0))
+    assert error is not None
+    assert "compatibility ID 1" in error
+
+
+def test_source_is_cfr_accepts_24000_1001_packet_pts_quantized_to_milliseconds(
+    monkeypatch, tmp_path
+):
+    """41/42 ms packet deltas are CFR when the MKV time base is 1 ms."""
+    import json
+
+    from backend.workers._dv_vaapi import source_is_cfr
+
+    payload = json.dumps(
+        {
+            "streams": [{"avg_frame_rate": "24000/1001", "time_base": "1/1000"}],
+            "packets": [{"pts": pts} for pts in [0, 41, 83, 125, 166, 208]],
+        }
+    )
+    calls = []
+    monkeypatch.setattr(
+        _dv_vaapi,
+        "_capture_process",
+        lambda cmd, **kwargs: (calls.append(cmd) or _completed(payload)),
+    )
+    assert source_is_cfr(
+        str(tmp_path / "cfr.mkv"), cancel_event=None, progress_callback=None, detail_callback=None
+    )
+    assert "-show_packets" in calls[0]
+    assert "-show_frames" not in calls[0]
+
+
+def test_source_is_cfr_rejects_variable_packet_pts(monkeypatch, tmp_path):
+    """A 2-frame PTS gap is rejected even when the average frame rate says CFR."""
+    import json
+
+    from backend.workers._dv_vaapi import source_is_cfr
+
+    payload = json.dumps(
+        {
+            "streams": [{"avg_frame_rate": "24000/1001", "time_base": "1/1000"}],
+            "packets": [{"pts": pts} for pts in [0, 42, 84, 126, 210]],
+        }
+    )
+    monkeypatch.setattr(_dv_vaapi, "_capture_process", lambda *a, **k: _completed(payload))
+    assert not source_is_cfr(
+        str(tmp_path / "vfr.mkv"), cancel_event=None, progress_callback=None, detail_callback=None
+    )
+
+
+def test_source_is_cfr_rejects_missing_packet_pts(monkeypatch, tmp_path):
+    """An absent PTS fails closed rather than silently skipping the packet."""
+    import json
+
+    from backend.workers._dv_vaapi import source_is_cfr
+
+    payload = json.dumps(
+        {
+            "streams": [{"avg_frame_rate": "24000/1001", "time_base": "1/1000"}],
+            "packets": [{"pts": 0}, {}, {"pts": 83}],
+        }
+    )
+    monkeypatch.setattr(_dv_vaapi, "_capture_process", lambda *a, **k: _completed(payload))
+    with pytest.raises(DVVaapiError, match="missing PTS"):
+        source_is_cfr(
+            str(tmp_path / "missing-pts.mkv"),
+            cancel_event=None,
+            progress_callback=None,
+            detail_callback=None,
+        )
+
+
+def test_first_frame_hdr_probe_failure_is_not_treated_as_no_metadata(monkeypatch):
+    """An ffprobe error is distinguished from a valid probe with no HDR SEI."""
+    from backend.workers._dv_vaapi import first_frame_hdr_sei
+
+    class Result:
+        returncode = 1
+        stdout = "{}"
+        stderr = "ffprobe failed"
+
+    monkeypatch.setattr(
+        _dv_vaapi, "_capture_process", lambda *a, **k: _completed("{}", 1, "ffprobe failed")
+    )
+    assert first_frame_hdr_sei("input.mkv") is None
+
+
+def test_verify_rejects_profile_8_without_hdr10_compatibility(verify_env):
+    """The output record must also identify HDR10 compatibility ID 1."""
+    verify_env.out["info"] = _info(
+        verify_env.tmp / "out",
+        video_streams=[_video(dv_bl_signal_compatibility_id=0)],
+    )
+    with pytest.raises(DVVaapiError, match="compatibility ID 1"):
+        verify_env.verify()
+
+
+def test_capture_process_honours_cancel_during_verification():
+    """Finite verification subprocesses are cancellable instead of blocking in run()."""
+    event = threading.Event()
+    timer = threading.Timer(0.1, event.set)
+    timer.start()
+    try:
+        with pytest.raises(CancelledError):
+            _dv_vaapi._capture_process(
+                [sys.executable, "-c", "import time; time.sleep(20)"],
+                timeout=60,
+                cancel_event=event,
+            )
+    finally:
+        timer.cancel()
+
+
+def test_verify_rejects_changed_frame_rate(verify_env):
+    """Output frame rate is checked against the source rather than assumed."""
+    verify_env.out["info"] = _info(
+        verify_env.tmp / "out", video_streams=[_video(frame_rate="25/1")]
+    )
+    with pytest.raises(DVVaapiError, match="frame rate"):
+        verify_env.verify()
+
+
+def test_verify_rejects_changed_track_flags(verify_env):
+    """Default track flags are covered by stream preservation checks."""
+    changed_audio = _audio("eac3", "eng")
+    changed_audio.is_default = True
+    verify_env.out["info"] = _info(verify_env.tmp / "out", audio_streams=[changed_audio])
+    with pytest.raises(DVVaapiError, match="audio tracks"):
+        verify_env.verify()
+
+
+def test_verify_rejects_same_count_chapter_metadata_change(verify_env):
+    """Chapter details are compared, not merely the chapter count."""
+    verify_env.out["info"] = _info(verify_env.tmp / "out", chapters=[{"id": 1}, {"id": 3}])
+    with pytest.raises(DVVaapiError, match="chapters"):
+        verify_env.verify()
+
+
+def test_ffprobe_parser_reads_dv_compatibility_id():
+    """The Profile 8.1 gate consumes ffprobe's DOVI configuration record."""
+    from backend.utils.ffprobe import FFProbe
+
+    video = FFProbe()._parse_video_stream(
+        {
+            "index": 0,
+            "codec_name": "hevc",
+            "width": 3840,
+            "height": 2160,
+            "pix_fmt": "yuv420p10le",
+            "r_frame_rate": "24000/1001",
+            "side_data_list": [
+                {
+                    "side_data_type": "DOVI configuration record",
+                    "dv_profile": 8,
+                    "dv_bl_signal_compatibility_id": 1,
+                }
+            ],
+        }
+    )
+    assert video.dv_profile == 8
+    assert video.dv_bl_signal_compatibility_id == 1
+
+
+def test_ffprobe_file_verification_honours_cancel(tmp_path):
+    """The full stream/metadata probe can be cancelled during the verification stage."""
+    from backend.utils.ffprobe import FFProbe
+
+    executable = tmp_path / "ffprobe-sleeper"
+    executable.write_text("#!/bin/sh\nsleep 20\n")
+    executable.chmod(0o755)
+    media = tmp_path / "input.mkv"
+    media.touch()
+    event = threading.Event()
+    timer = threading.Timer(0.1, event.set)
+    timer.start()
+    try:
+        with pytest.raises(InterruptedError, match="cancelled"):
+            FFProbe(str(executable)).get_file_info_cancellable(str(media), event)
+    finally:
+        timer.cancel()
+
+
+def test_verify_rejects_changed_container_tags(verify_env):
+    """Container-level metadata differences prevent the original from being replaced."""
+    verify_env.src_info.format_tags["COMMENT"] = "original user metadata"
+    verify_env.out["info"] = _info(verify_env.tmp / "out", format_tags={"COMMENT": "changed"})
+    with pytest.raises(DVVaapiError, match="container user metadata"):
+        verify_env.verify()
+
+
+def test_verify_ignores_intentionally_regenerated_title_and_muxer_tags(verify_env):
+    """A chosen output title and technical mux tags are not source-user metadata."""
+    verify_env.src_info.format_tags.update(
+        {"TITLE": "source title", "ENCODER": "old", "COMMENT": "kept"}
+    )
+    verify_env.out["info"] = _info(
+        verify_env.tmp / "out",
+        format_tags={
+            "TITLE": "job title",
+            "ENCODER": "new",
+            "MUXING_APP": "mkvmerge",
+            "COMMENT": "kept",
+        },
+    )
+    verify_env.verify(mux_title="job title")
+
+
+def test_source_is_cfr_rejects_cumulative_pts_drift(monkeypatch, tmp_path):
+    """Tick-sized interval error must not accumulate beyond mux cadence."""
+    import json
+
+    from backend.workers._dv_vaapi import source_is_cfr
+
+    payload = json.dumps(
+        {
+            "streams": [{"avg_frame_rate": "24000/1001", "time_base": "1/1000"}],
+            # Every 42 ms interval is individually within one tick, but drift grows.
+            "packets": [{"pts": pts} for pts in [0, 42, 84, 126, 168, 210]],
+        }
+    )
+    monkeypatch.setattr(_dv_vaapi, "_capture_process", lambda *a, **k: _completed(payload))
+    assert not source_is_cfr(
+        str(tmp_path / "drifting.mkv"),
+        cancel_event=None,
+        progress_callback=None,
+        detail_callback=None,
+    )
