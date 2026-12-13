@@ -27,6 +27,7 @@ from backend.utils.ffprobe import (
     subtitle_needs_transcode,
 )
 from backend.utils.hwaccel import HWAccelCaps, resolve_encoder
+from backend.workers import _dv_vaapi
 from backend.workers._progress import ffmpeg_error_summary, run_ffmpeg_with_progress
 from backend.workers._safe_move import safe_replace, wait_for_output_file
 
@@ -342,12 +343,18 @@ class VideoConverter:
         # --- Dolby Vision retention (custom encode option) ----------------
         # When requested, carry the DV dynamic metadata through the re-encode
         # as Profile 8.1 instead of stripping to plain HDR10.  Hard
-        # requirements: DV source, HEVC target via software x265 (hardware
-        # encoders cannot attach per-frame RPUs), no SDR tone-mapping, and no
-        # rescale (RPU L5 active-area offsets are relative to the source
-        # raster).
+        # requirements: DV source, HEVC target via software x265 or VA-API
+        # (other hardware encoders cannot attach per-frame RPUs), no SDR
+        # tone-mapping, and no rescale (RPU L5 active-area offsets are
+        # relative to the source raster).
+        #
+        # x265 passes the RPUs through the encoder (``-dolbyvision 1``).
+        # hevc_vaapi cannot, so on VA-API the RPUs are extracted from the
+        # source and re-injected into the encoded stream with dovi_tool
+        # (Profile 8 sources only — see backend/workers/_dv_vaapi.py).
         retain_dv = bool(encode_options and encode_options.get("retain_dv"))
         dv_retain_active = False
+        dv_vaapi_active = False
         if retain_dv:
             if not video.is_dolby_vision:
                 logger.info(
@@ -365,10 +372,19 @@ class VideoConverter:
                     and video.height
                     and video.height > int(str(_target_res).rstrip("p"))
                 )
-                if codec_to != "hevc" or encoder != "libx265":
+                _use_dv_vaapi = codec_to == "hevc" and encoder == "hevc_vaapi"
+                if _use_dv_vaapi:
+                    _dv_error = _dv_vaapi.preflight_error(
+                        video,
+                        encode_options,
+                        would_downscale=_would_downscale,
+                        pix_fmt=self.config.pix_fmt,
+                        profile=self.config.profile,
+                    )
+                elif codec_to != "hevc" or encoder != "libx265":
                     _dv_error = (
-                        "Dolby Vision retention requires software HEVC encoding (libx265); "
-                        f"current target is {encoder}"
+                        "Dolby Vision retention requires software (libx265) or VA-API HEVC "
+                        f"encoding; current target is {encoder}"
                     )
                 elif encode_options and encode_options.get("strip_hdr"):
                     _dv_error = "Dolby Vision retention cannot be combined with SDR tone-mapping"
@@ -394,7 +410,10 @@ class VideoConverter:
                         content_type=content_type.value,
                         error=_dv_error,
                     )
-                dv_retain_active = True
+                if _use_dv_vaapi:
+                    dv_vaapi_active = True
+                else:
+                    dv_retain_active = True
 
         # Prepare output path
         replace_input = output_file is None
@@ -483,42 +502,78 @@ class VideoConverter:
                 except OSError:
                     pass
 
-            cmd = self._build_ffmpeg_command(
-                str(input_path),
-                str(temp_file),
-                content_type,
-                video,
-                encode_options=encode_options,
-                title=title,
-                attachments=info.attachment_streams or None,
-                subtitle_streams=info.subtitle_streams or None,
-                dv_passthrough=dv_retain_active,
-                dv_bl_input=dv_bl_input,
-            )
-            logger.debug("Running: %s", " ".join(cmd))
-            if log_cb:
-                log_cb("app", "info", f"$ {' '.join(cmd)}")
-
-            # Estimate total frames for progress when out_time_us is N/A
-            # (common with HW encoders like QSV).
-            _total_frames: float | None = None
-            if info.duration and video.frame_rate:
+            if dv_vaapi_active:
                 try:
-                    num, den = video.frame_rate.split("/")
-                    _total_frames = info.duration * int(num) / int(den)
-                except (ValueError, ZeroDivisionError):
-                    pass
+                    _dv_vaapi.run_pipeline(
+                        str(input_path),
+                        temp_file,
+                        temp_dir,
+                        video,
+                        info,
+                        self.ffprobe,
+                        build_encode_cmd=lambda out: self._build_vaapi_dv_video_command(
+                            str(input_path), out, content_type, video, encode_options
+                        ),
+                        title=title,
+                        job_timeout=self.config.job_timeout or None,  # 0 = no timeout
+                        cancel_event=cancel_event,
+                        log_cb=log_cb,
+                        progress_callback=progress_callback,
+                        detail_callback=detail_callback,
+                        affinity_fn=self.affinity_fn,
+                    )
+                except _dv_vaapi.DVVaapiError as exc:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    logger.error("Dolby Vision VA-API pipeline failed: %s", exc)
+                    return VideoConversionResult(
+                        success=False,
+                        input_file=input_file,
+                        output_file=output_file,
+                        original_size=info.size,
+                        new_size=0,
+                        codec_from=video.codec_name,
+                        codec_to=codec_to,
+                        content_type=content_type.value,
+                        error=f"Dolby Vision (VA-API) failed: {exc}",
+                    )
+                returncode, stderr_text = 0, ""
+            else:
+                cmd = self._build_ffmpeg_command(
+                    str(input_path),
+                    str(temp_file),
+                    content_type,
+                    video,
+                    encode_options=encode_options,
+                    title=title,
+                    attachments=info.attachment_streams or None,
+                    subtitle_streams=info.subtitle_streams or None,
+                    dv_passthrough=dv_retain_active,
+                    dv_bl_input=dv_bl_input,
+                )
+                logger.debug("Running: %s", " ".join(cmd))
+                if log_cb:
+                    log_cb("app", "info", f"$ {' '.join(cmd)}")
 
-            returncode, stderr_text = run_ffmpeg_with_progress(
-                cmd,
-                duration_secs=info.duration,
-                progress_cb=progress_callback,
-                timeout=self.config.job_timeout or None,  # 0 = no timeout
-                cancel_event=cancel_event,
-                total_frames=_total_frames,
-                log_cb=log_cb,
-                affinity_fn=self.affinity_fn,
-            )
+                # Estimate total frames for progress when out_time_us is N/A
+                # (common with HW encoders like QSV).
+                _total_frames: float | None = None
+                if info.duration and video.frame_rate:
+                    try:
+                        num, den = video.frame_rate.split("/")
+                        _total_frames = info.duration * int(num) / int(den)
+                    except (ValueError, ZeroDivisionError):
+                        pass
+
+                returncode, stderr_text = run_ffmpeg_with_progress(
+                    cmd,
+                    duration_secs=info.duration,
+                    progress_cb=progress_callback,
+                    timeout=self.config.job_timeout or None,  # 0 = no timeout
+                    cancel_event=cancel_event,
+                    total_frames=_total_frames,
+                    log_cb=log_cb,
+                    affinity_fn=self.affinity_fn,
+                )
 
             # The converted base layer is nearly source-sized; free it as soon
             # as the encode is done rather than waiting for temp-dir cleanup.
@@ -566,7 +621,7 @@ class VideoConverter:
 
             # Confirm the DV metadata actually survived the encode. A missing
             # record still leaves a valid HDR10 file, so warn rather than fail.
-            if dv_retain_active:
+            if dv_retain_active or dv_vaapi_active:
                 _out_info = self.ffprobe.get_file_info(str(temp_file))
                 _out_video = _out_info.primary_video if _out_info else None
                 if _out_video and _out_video.is_dolby_vision:
@@ -1781,6 +1836,71 @@ class VideoConverter:
         if title:
             cmd.extend(["-metadata", f"title={title}"])
         cmd.append(output_file)
+        return cmd
+
+    def _build_vaapi_dv_video_command(
+        self,
+        input_file: str,
+        output_file: str,
+        content_type: ContentType,
+        video: VideoStream,
+        encode_options: dict | None,
+    ) -> list[str]:
+        """Build the ffmpeg command for the VA-API Dolby Vision path.
+
+        Software decode + ``hevc_vaapi`` CQP, video only, raw HEVC out.  The
+        audio/subtitles/chapters are muxed back from the source afterwards
+        (see ``_dv_vaapi``).  ``-fps_mode passthrough`` keeps exactly one
+        encoded frame per decoded frame so the RPU list (one per frame) stays
+        aligned; timing is re-applied at mux time from the source frame rate.
+        """
+        quality, _framerate = self._get_quality_params(content_type, "hevc_vaapi", encode_options)
+        device = "/dev/dri/renderD128"
+        if self.hw_caps and self.hw_caps.render_devices:
+            device = self.hw_caps.render_devices[0]
+
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-stats",
+            "-init_hw_device",
+            f"vaapi=hw:{device}",
+            "-filter_hw_device",
+            "hw",
+        ]
+        if self.ffmpeg_threads > 0:
+            cmd.extend(["-threads", str(self.ffmpeg_threads)])
+        cmd.extend(
+            [
+                "-err_detect",
+                "ignore_err",
+                "-analyzeduration",
+                "200M",
+                "-probesize",
+                "200M",
+                "-i",
+                input_file,
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-filter:v:0",
+                self._build_preupload_sw_filter("p010", encode_options, video) + ",hwupload",
+                "-c:v:0",
+                "hevc_vaapi",
+                "-rc_mode",
+                "CQP",
+                "-qp",
+                str(quality),
+                "-fps_mode",
+                "passthrough",
+            ]
+        )
+        cmd.extend(self._build_color_args(video))
+        cmd.extend(["-f", "hevc", output_file])
         return cmd
 
     def _build_vaapi_command(

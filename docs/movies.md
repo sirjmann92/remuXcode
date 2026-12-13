@@ -85,7 +85,11 @@ The **Custom Encode** button (in the detail panel and the Analyze modal) queues 
 - **Target Resolution** — Original, 1080p, or 720p (downscale only; sources at or below the target are not upscaled)
 - **HDR Handling**:
   - **Keep HDR** — HDR10 metadata is preserved; Dolby Vision RPU is stripped (HDR10 base layer kept)
-  - **Keep HDR + DV** — re-encodes Dolby Vision sources (including Profile 7 remuxes) while retaining DV as **Profile 8.1** with HDR10 fallback. Profile 7 RPUs are converted with `dovi_tool` before the encode. Requires a DV source and software HEVC (libx265) encoding, and locks resolution to Original
+  - **Keep HDR + DV** — re-encodes Dolby Vision sources while retaining DV as **Profile 8.1** with HDR10 fallback, and locks resolution to Original. Requires a DV source and either:
+    - **software HEVC (libx265)** — handles Profile 7 remuxes too: their RPUs are converted with `dovi_tool` before the encode; or
+    - **VAAPI HEVC** (`hevc_vaapi`, the Hardware Accelerator set to `vaapi`) — **Profile 8 sources only**; Profile 5 and 7 sources are rejected before any work starts. The GPU encoder cannot carry the per-frame Dolby Vision metadata (RPUs), so the job extracts them from the source, encodes the video on the GPU, re-injects them with `dovi_tool` and muxes the result with the original audio, subtitles, chapters and attachments using `mkvmerge`. See *Dolby Vision on VAAPI* below
+
+    Other hardware encoders (QSV, NVENC) cannot retain Dolby Vision; such a job fails with an explanatory error
   - **Strip to SDR** — tone-maps HDR (including DV) to BT.709 SDR
 - The job always force-re-encodes the video; audio and cleanup phases still run per your configuration settings
 - **Encoding Overrides** *(optional)* — override the configured quality/preset/VBV for this job only, leaving your library-wide Settings untouched:
@@ -96,6 +100,28 @@ The **Custom Encode** button (in the detail panel and the Analyze modal) queues 
   - **Use 4K recommendations** — shown when the target is Original, the job will use software HEVC, and your VBV Max Rate is below 80000. One click sets **VBV Max** to `80000` and leaves quality and preset at your defaults. Why only VBV: CRF already scales with resolution, so your 1080p CRF gives the same perceived quality at 4K; but grainy or complex 4K sources at CRF 18 average 30–40 Mbps, so a 40 Mbps cap clips their peaks — exactly the scenes where grain turns to smear on a large screen
 
 Jobs queued this way show a **Custom Encode** badge on the Jobs page listing the chosen options.
+
+### Dolby Vision on VAAPI
+
+With the Hardware Accelerator set to `vaapi`, **Keep HDR + DV** runs a multi-stage job instead of a single FFmpeg call. The job detail shows the current stage (`Dolby Vision (VA-API) n/7`):
+
+1. Extract one RPU per frame from the source
+2. Encode the video on the GPU to a raw HEVC stream (one output frame per source frame; quality from **Quality / CRF**, default the VAAPI quality value)
+3. Compare the number of encoded frames with the number of RPUs — a mismatch aborts the job before anything is injected
+4. Re-inject the RPUs into the encoded stream
+5. Mux with the original audio, subtitles, chapters, attachments and tags (`mkvmerge`)
+6. Verify the result — codec, 10-bit, resolution, Dolby Vision Profile 8 record, colour signalling, duration, audio and subtitle tracks (codec and language), attachments, chapters, and the HDR10 static metadata (mastering display, MaxCLL/MaxFALL) must all match the source
+7. Read the RPUs back from the muxed file and compare them byte for byte with the source RPUs
+
+Only a file that passes every check replaces the original, through the usual safe replace. If any stage fails the job is marked failed, the temporary files are removed and the original is left untouched.
+
+Things to know:
+
+- **Profile 8 only.** Profile 5 and Profile 7 sources are rejected; use software HEVC for Profile 7 remuxes.
+- **Slower than a plain encode.** The source is read for the RPU extraction and again for the encode, and the muxed file is read back to verify it. The temp directory needs free space of at least the source file size.
+- **The decoder must return every source frame.** If it skips frames (damaged data, for example) the frame/RPU check in stage 3 stops the job instead of shifting the metadata. This can only be detected after the GPU encode.
+- **Hardware encoder quality.** `hevc_vaapi` has no film-grain or psychovisual tools, so very fine grain is softened compared with software x265 at similar file sizes. Compare a short sample before converting a library.
+- The GPU encode (stage 2) is bound by `processing.job_timeout` in `config.yaml` (7200 s by default); the other stages have a 4-hour cap each.
 
 ---
 
