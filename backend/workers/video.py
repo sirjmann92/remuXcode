@@ -30,6 +30,7 @@ from backend.utils.hwaccel import HWAccelCaps, resolve_encoder
 from backend.workers import _dv_vaapi
 from backend.workers._progress import ffmpeg_error_summary, run_ffmpeg_with_progress
 from backend.workers._safe_move import safe_replace, wait_for_output_file
+from backend.workers._vaapi_geometry import VaapiGeometryError, normalize_vaapi_geometry
 
 logger = logging.getLogger(__name__)
 
@@ -618,6 +619,29 @@ class VideoConverter:
                         f"after retries — temp dir preserved for inspection: {temp_file}"
                     ),
                 )
+
+            # Mesa < 26.2 radeonsi pads hevc_vaapi pictures to the hardware alignment
+            # without a conformance window (green band when played).  Crop the
+            # bitstream (no re-encode) before the file replaces the original.
+            if encoder == "hevc_vaapi" and not dv_vaapi_active:
+                try:
+                    normalize_vaapi_geometry(
+                        temp_file, temp_dir, cancel_event=cancel_event, log_cb=log_cb
+                    )
+                except VaapiGeometryError as exc:
+                    temp_file.unlink(missing_ok=True)
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    return VideoConversionResult(
+                        success=False,
+                        input_file=input_file,
+                        output_file=output_file,
+                        original_size=info.size,
+                        new_size=0,
+                        codec_from=video.codec_name,
+                        codec_to=codec_to,
+                        content_type=content_type.value,
+                        error=f"VA-API padding fix failed: {exc}",
+                    )
 
             # Confirm the DV metadata actually survived the encode. A missing
             # record still leaves a valid HDR10 file, so warn rather than fail.
