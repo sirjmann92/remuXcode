@@ -104,9 +104,7 @@ def test_non_pq_video_skips_the_frame_probe(frame_probe, transfer):
     assert frame_probe["calls"] == []
 
 
-@pytest.mark.parametrize(
-    "error", [subprocess.TimeoutExpired("ffprobe", 30), OSError("no ffprobe")]
-)
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("ffprobe", 30), OSError("no ffprobe")])
 def test_frame_probe_failure_leaves_the_flag_unset(frame_probe, error):
     """A failed frame probe never breaks file analysis."""
     frame_probe["raise"] = error
