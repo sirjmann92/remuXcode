@@ -46,8 +46,13 @@ onMount(() => {
     });
 });
 
-// DV retention always encodes with software x265, whatever hw_accel says.
-const encoder = $derived(hdrMode === 'keep_dv' ? 'libx265' : (videoConfig?.active_encoder ?? ''));
+// DV retention encodes with software x265 unless the configured encoder is
+// VA-API: hevc_vaapi cannot carry per-frame RPUs, so the backend extracts them
+// from the source and re-injects them after the GPU encode (Profile 8.1 only (HDR10 compatibility ID 1)).
+const dvViaVaapi = $derived(hdrMode === 'keep_dv' && videoConfig?.active_encoder === 'hevc_vaapi');
+const encoder = $derived(
+  hdrMode === 'keep_dv' && !dvViaVaapi ? 'libx265' : (videoConfig?.active_encoder ?? ''),
+);
 const isSoftwareHevc = $derived(encoder === 'libx265');
 
 /** "18" when live action and anime agree, else "18 / 19" (live / anime). */
@@ -123,13 +128,19 @@ const summaryLines = $derived.by(() => {
   if (stripHdr) {
     lines.push('Tone-map HDR/DV → SDR (BT.709)');
   }
-  if (retainDv) {
+  if (dvViaVaapi) {
+    lines.push(
+      'Retain Dolby Vision (Profile 8.1 only (HDR10 compatibility ID 1)): RPUs are extracted, re-injected after the encode and verified',
+    );
+  } else if (retainDv) {
     lines.push('Retain Dolby Vision as Profile 8.1 (HDR10 fallback included)');
   }
   lines.push(
-    retainDv
-      ? 'Force video re-encode to HEVC (software x265)'
-      : 'Force video re-encode to configured codec (AV1/HEVC)',
+    dvViaVaapi
+      ? 'Force video re-encode to HEVC (VA-API)'
+      : retainDv
+        ? 'Force video re-encode to HEVC (software x265)'
+        : 'Force video re-encode to configured codec (AV1/HEVC)',
   );
   if (crfOverride !== '')
     lines.push(`Quality/CRF override: ${crfOverride} (configured default otherwise)`);
@@ -241,8 +252,10 @@ async function handleQueue() {
       </div>
       {#if hdrMode === 'strip'}
         <p class="text-xs text-base-content/85 mt-1">HDR (including Dolby Vision) will be tone-mapped to BT.709 SDR.</p>
+      {:else if dvViaVaapi}
+        <p class="text-xs text-base-content/85 mt-1">Dolby Vision is kept on the VA-API encode: the RPUs are extracted from the source, re-injected after encoding and checked for matching frame/RPU counts and an RPU round trip before the original is replaced; this does not prove each RPU temporal association. Profile 8.1 only (HDR10 compatibility ID 1; Profile 5/7 will fail); forces original resolution. Takes longer than a plain encode because of the extra read/verify passes.</p>
       {:else if hdrMode === 'keep_dv'}
-        <p class="text-xs text-base-content/85 mt-1">Dolby Vision is re-encoded as Profile 8.1 (dynamic metadata kept, HDR10 fallback included). Requires a DV source and software HEVC encoding; forces original resolution.</p>
+        <p class="text-xs text-base-content/85 mt-1">Dolby Vision is re-encoded as Profile 8.1 (dynamic metadata kept, HDR10 fallback included). Requires a DV source and software HEVC encoding (or VA-API for Profile 8.1 (HDR10 compatibility ID 1)); forces original resolution.</p>
       {:else}
         <p class="text-xs text-base-content/85 mt-1">HDR10 metadata is preserved. Dolby Vision RPU is stripped (HDR10 base layer kept).</p>
       {/if}

@@ -5,13 +5,18 @@ Provides structured access to media file information via ffprobe.
 Returns parsed JSON data about video, audio, and subtitle streams.
 """
 
+from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+import threading
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +117,8 @@ class VideoStream:
     # Dolby Vision profile number (5, 7, 8, …) from the DOVI configuration
     # record.  None when DV was detected only via codec-tag fallback.
     dv_profile: int | None = None
+    # Dolby Vision base-layer signal compatibility ID from dvcC/dvvC.
+    dv_bl_signal_compatibility_id: int | None = None
     # HDR10+ dynamic metadata detected (SMPTE ST 2094-40 side data)
     is_hdr10_plus: bool = False
     # True when this is an embedded cover art / poster image (attached_pic=1).
@@ -423,6 +430,79 @@ class FFProbe:
             logger.error("Error analyzing %s: %s", file_path, e)
             return None
 
+    def get_file_info_cancellable(
+        self,
+        file_path: str,
+        cancel_event: threading.Event | None,
+        heartbeat: Callable[[], None] | None = None,
+    ) -> MediaInfo | None:
+        """Probe a media file while honoring job cancellation and heartbeat callbacks."""
+        path = Path(file_path)
+        if not path.exists():
+            logger.error("File not found: %s", file_path)
+            return None
+        cmd = [
+            self.ffprobe_path,
+            "-v",
+            "quiet",
+            "-analyzeduration",
+            "200M",
+            "-probesize",
+            "200M",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-show_chapters",
+            str(path),
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            logger.error("Cannot start ffprobe for %s: %s", file_path, exc)
+            return None
+        started = time.monotonic()
+        last_heartbeat = started
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
+                    raise InterruptedError("media probe cancelled")
+                try:
+                    stdout, stderr = proc.communicate(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    now = time.monotonic()
+                    if now - started >= 3600:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.communicate()
+                        logger.error("ffprobe timeout for %s", file_path)
+                        return None
+                    if heartbeat is not None and now - last_heartbeat >= 10:
+                        last_heartbeat = now
+                        heartbeat()
+            if proc.returncode != 0:
+                logger.error("ffprobe failed for %s: %s", file_path, stderr)
+                return None
+            return self._parse_media_info(path, json.loads(stdout))
+        except json.JSONDecodeError as exc:
+            logger.error("Failed to parse ffprobe output for %s: %s", file_path, exc)
+            return None
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+
     def _parse_media_info(self, path: Path, data: dict) -> MediaInfo:
         """Parse ffprobe JSON output into MediaInfo object."""
         format_info = data.get("format", {})
@@ -587,6 +667,22 @@ class FFProbe:
             hdr_max_cll=hdr_max_cll,
             is_dolby_vision=is_dolby_vision,
             dv_profile=dv_profile,
+            dv_bl_signal_compatibility_id=next(
+                (
+                    int(
+                        sd.get(
+                            "dv_bl_signal_compatibility_id", sd.get("bl_signal_compatibility_id")
+                        )
+                    )
+                    for sd in side_data_list
+                    if sd.get("side_data_type") == "DOVI configuration record"
+                    and sd.get(
+                        "dv_bl_signal_compatibility_id", sd.get("bl_signal_compatibility_id")
+                    )
+                    is not None
+                ),
+                None,
+            ),
             is_hdr10_plus=is_hdr10_plus,
             field_order=stream.get("field_order") or None,
             is_ebml_attachment=stream.get("disposition", {}).get("attached_pic", 0) == 1,
