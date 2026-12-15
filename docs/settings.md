@@ -46,6 +46,8 @@ cat config/.api_key
 | **Convert 10-bit H.264** | Re-encode 10-bit AVC (High 10 profile) to HEVC/AV1. This is the primary use case — 10-bit H.264 has limited hardware decoder support on older devices. | `true` |
 | **Convert 8-bit H.264** | Re-encode standard 8-bit AVC. Results in larger output files in most cases — only enable if you specifically need to eliminate H.264. | `false` |
 | **Convert Legacy Codecs** | Re-encode VC-1, MPEG-2, MPEG-4/XviD/DivX, WMV. These codecs have poor support on modern devices and streaming clients. | `true` |
+| **Convert Dolby Vision → HDR10** | Re-encode Dolby Vision files, keeping the HDR10 base layer and dropping the DV metadata. Off = DV files are skipped by automatic conversion. To keep DV instead, use Custom Encode → **Keep HDR + DV** (see [Movies → Custom Encode](movies.md#custom-encode)). | `false` |
+| **Convert HDR10+ → HDR10** | Re-encode HDR10+ files, keeping the static HDR10 metadata and dropping the HDR10+ dynamic metadata (no encode path carries it through). Off = HDR10+ files are skipped by automatic conversion. HDR10+ is detected from the first video frame, where it is stored. | `false` |
 | **Anime Only** | When enabled, the video worker only processes files detected as anime. All other content is skipped. Mutually exclusive with Live Action Only. | `true` |
 | **Live Action Only** | When enabled, the video worker only processes live action files, skipping anime. Mutually exclusive with Anime Only. | `false` |
 
