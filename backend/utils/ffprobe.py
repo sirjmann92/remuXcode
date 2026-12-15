@@ -394,6 +394,49 @@ class FFProbe:
             str(path),
         ]
 
+    def _with_frame_hdr10_plus(self, path: Path, info: MediaInfo) -> MediaInfo:
+        """Detect HDR10+ from the first decoded frame of PQ video.
+
+        HDR10+ (SMPTE ST 2094-40) is carried as per-frame SEI, which
+        ``-show_streams`` never reports, so stream side data alone misses it on
+        real files. Only PQ video can carry HDR10+, so SDR/HLG pay nothing;
+        for PQ the cost is one frame (~0.1 s).
+        """
+        video = info.primary_video
+        if video is None or video.is_hdr10_plus or video.color_trc != "smpte2084":
+            return info
+        try:
+            result = subprocess.run(
+                [
+                    self.ffprobe_path,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    str(video.index),
+                    "-read_intervals",
+                    "%+#1",
+                    "-show_frames",
+                    "-show_entries",
+                    "frame=side_data_list",
+                    "-of",
+                    "json",
+                    str(path),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            frames = json.loads(result.stdout or "{}").get("frames") or []
+        except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
+            logger.debug("HDR10+ frame probe failed for %s: %s", path, exc)
+            return info
+        if frames:
+            video.is_hdr10_plus = self._parse_hdr_side_data(frames[0].get("side_data_list") or [])[
+                3
+            ]
+        return info
+
     def get_file_info(self, file_path: str) -> MediaInfo | None:
         """Get complete information about a media file.
 
@@ -422,7 +465,7 @@ class FFProbe:
                 return None
 
             data = json.loads(result.stdout)
-            return self._parse_media_info(path, data)
+            return self._with_frame_hdr10_plus(path, self._parse_media_info(path, data))
 
         except subprocess.TimeoutExpired:
             logger.error("ffprobe timeout for %s", file_path)
@@ -483,7 +526,9 @@ class FFProbe:
             if proc.returncode != 0:
                 logger.error("ffprobe failed for %s: %s", file_path, stderr)
                 return None
-            return self._parse_media_info(path, json.loads(stdout))
+            return self._with_frame_hdr10_plus(
+                path, self._parse_media_info(path, json.loads(stdout))
+            )
         except json.JSONDecodeError as exc:
             logger.error("Failed to parse ffprobe output for %s: %s", file_path, exc)
             return None
