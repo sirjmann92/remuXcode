@@ -376,6 +376,24 @@ class FFProbe:
         self.ffprobe_path = ffprobe_path
         self.strip_cover_art = strip_cover_art
 
+    def _file_info_cmd(self, path: Path) -> list[str]:
+        """The ffprobe command behind get_file_info() and get_file_info_cancellable()."""
+        return [
+            self.ffprobe_path,
+            "-v",
+            "quiet",
+            "-analyzeduration",
+            "200M",
+            "-probesize",
+            "200M",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-show_chapters",
+            str(path),
+        ]
+
     def get_file_info(self, file_path: str) -> MediaInfo | None:
         """Get complete information about a media file.
 
@@ -392,21 +410,7 @@ class FFProbe:
 
         try:
             result = subprocess.run(
-                [
-                    self.ffprobe_path,
-                    "-v",
-                    "quiet",
-                    "-analyzeduration",
-                    "200M",
-                    "-probesize",
-                    "200M",
-                    "-print_format",
-                    "json",
-                    "-show_format",
-                    "-show_streams",
-                    "-show_chapters",
-                    str(path),
-                ],
+                self._file_info_cmd(path),
                 check=False,
                 capture_output=True,
                 text=True,
@@ -441,21 +445,7 @@ class FFProbe:
         if not path.exists():
             logger.error("File not found: %s", file_path)
             return None
-        cmd = [
-            self.ffprobe_path,
-            "-v",
-            "quiet",
-            "-analyzeduration",
-            "200M",
-            "-probesize",
-            "200M",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            "-show_chapters",
-            str(path),
-        ]
+        cmd = self._file_info_cmd(path)
         try:
             proc = subprocess.Popen(
                 cmd,

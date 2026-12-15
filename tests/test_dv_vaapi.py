@@ -506,7 +506,8 @@ class _Pipeline:
         self.tmp = tmp_path
 
         monkeypatch.setattr(_dv_vaapi, "run_tool_pipeline", self._run_tool)
-        monkeypatch.setattr(_dv_vaapi, "source_is_cfr", lambda *a, **k: True)
+        self.cfr = True
+        monkeypatch.setattr(_dv_vaapi, "source_is_cfr", self._cfr)
         monkeypatch.setattr(_dv_vaapi, "run_ffmpeg_with_progress", self._encode)
         monkeypatch.setattr(
             _dv_vaapi, "count_video_packets", lambda path, **kwargs: self._count(path)
@@ -540,6 +541,10 @@ class _Pipeline:
             self.calls.append("mux")
             Path(stages[0][3]).write_bytes(b"mkv")
 
+    def _cfr(self, *args, **kwargs):
+        self.calls.append("cfr-check")
+        return self.cfr
+
     def _encode(self, cmd, **kwargs):
         self.calls.append("encode")
         if self.encode_rc == 0:
@@ -552,7 +557,7 @@ class _Pipeline:
     def _verify(self, *args, **kwargs):
         self.calls.append("verify")
 
-    def run(self, *, title="Film", log_cb=None, progress=None):
+    def run(self, *, title="Film", log_cb=None, progress=None, video=None):
         temp_dir = self.tmp / "job"
         temp_dir.mkdir(exist_ok=True)
         info = _info(self.tmp / "src.mkv", size=1000)
@@ -560,7 +565,7 @@ class _Pipeline:
             "/media/src.mkv",
             temp_dir / "out.mkv",
             temp_dir,
-            info.primary_video,
+            video or info.primary_video,
             info,
             SimpleNamespace(),
             build_encode_cmd=lambda out: ["ffmpeg", "-i", "x", out],
@@ -585,6 +590,7 @@ def test_pipeline_runs_every_stage_in_order_and_cleans_up(pipeline):
     progress = MagicMock()
     temp_dir = pipeline.run(progress=progress)
     assert pipeline.calls == [
+        "cfr-check",
         "extract-rpu",
         "encode",
         "inject-rpu",
@@ -595,6 +601,24 @@ def test_pipeline_runs_every_stage_in_order_and_cleans_up(pipeline):
     assert (temp_dir / "out.mkv").exists()
     assert not (temp_dir / "dv-vaapi").exists()  # intermediates removed
     progress.assert_any_call(99.0)
+
+
+def test_pipeline_rejects_vfr_before_reading_the_source_for_rpus(pipeline):
+    """A VFR source is refused before the full-file RPU extraction runs."""
+    pipeline.cfr = False
+    with pytest.raises(DVVaapiError, match="variable-frame-rate"):
+        pipeline.run()
+    assert pipeline.calls == ["cfr-check"]
+
+
+def test_pipeline_warns_that_hdr10_plus_is_dropped(pipeline):
+    """HDR10+ is not carried through (as on every encode path); the job log says so."""
+    log = MagicMock()
+    pipeline.run(log_cb=log, video=_video(is_hdr10_plus=True))
+    assert any(
+        call.args[1] == "warning" and "HDR10+" in call.args[2] for call in log.call_args_list
+    )
+    assert "round-trip" in pipeline.calls  # a warning, not a rejection
 
 
 def test_pipeline_muxes_new_video_with_original_everything_else(pipeline):
@@ -649,7 +673,7 @@ def test_pipeline_reports_encode_failure_without_injecting(pipeline):
     pipeline.encode_rc = 1
     with pytest.raises(DVVaapiError, match="Conversion failed"):
         pipeline.run()
-    assert pipeline.calls == ["extract-rpu", "encode"]
+    assert pipeline.calls == ["cfr-check", "extract-rpu", "encode"]
 
 
 def test_pipeline_refuses_when_the_temp_dir_is_too_small(pipeline):
@@ -1042,3 +1066,15 @@ def test_source_is_cfr_rejects_cumulative_pts_drift(monkeypatch, tmp_path):
         progress_callback=None,
         detail_callback=None,
     )
+
+
+def test_verify_ignores_the_mux_creation_time(verify_env):
+    """A fresh muxing date (mkvmerge writes one on every mux) must not fail verification."""
+    verify_env.src_info.format_tags.update(
+        {"creation_time": "2024-01-01T00:00:00.000000Z", "COMMENT": "kept"}
+    )
+    verify_env.out["info"] = _info(
+        verify_env.tmp / "out",
+        format_tags={"creation_time": "2026-12-15T13:55:07.000000Z", "COMMENT": "kept"},
+    )
+    verify_env.verify()

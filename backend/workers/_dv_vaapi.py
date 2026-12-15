@@ -500,7 +500,9 @@ def verify_output(
         problems.append("attachments differ from the source")
     if out_info.chapters != src_info.chapters:
         problems.append("chapters or chapter metadata differ from the source")
-    regenerated_tags = {"ENCODER", "ENCODER_SETTINGS", "MUXING_APP", "WRITING_APP"}
+    # Written afresh by every mux; mkvmerge always stamps a new muxing date
+    # (ffprobe: creation_time), so comparing it would fail every real file.
+    regenerated_tags = {"ENCODER", "ENCODER_SETTINGS", "MUXING_APP", "WRITING_APP", "CREATION_TIME"}
 
     def user_format_tags(tags: dict[str, str]) -> dict[str, str]:
         return {
@@ -637,6 +639,25 @@ def run_pipeline(
             ok_returncodes=ok_returncodes,
         )
 
+    if video.is_hdr10_plus:
+        # Same as every other encode path: HDR10+ dynamic metadata is not
+        # carried through. Dolby Vision and HDR10 static metadata are kept.
+        msg = "Source also has HDR10+; its dynamic metadata will be dropped (Dolby Vision is kept)"
+        logger.warning("%s: %s", msg, Path(input_file).name)
+        if log_cb:
+            log_cb("app", "warning", msg)
+
+    # Reject VFR before anything reads the whole file for RPU extraction.
+    if detail_callback:
+        detail_callback("Dolby Vision (VA-API): checking source frame timing")
+    if not source_is_cfr(
+        input_file,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
+        detail_callback=detail_callback,
+    ):
+        raise DVVaapiError("Dolby Vision VA-API currently rejects variable-frame-rate sources")
+
     # 1. Extract the source RPUs (one per frame, presentation order).
     _run(
         _rpu_stage(input_file, rpu_path),
@@ -659,13 +680,6 @@ def run_pipeline(
             f"cannot read the extracted RPU summary: {(summary.stderr or '').strip()[-300:]}"
         )
     rpu_frames = int(frames_match.group(1))
-    if not source_is_cfr(
-        input_file,
-        cancel_event=cancel_event,
-        progress_callback=progress_callback,
-        detail_callback=detail_callback,
-    ):
-        raise DVVaapiError("Dolby Vision VA-API currently rejects variable-frame-rate sources")
     if int(profile_match.group(1)) != 8 or rpu_frames <= 0:
         raise DVVaapiError(
             f"unexpected RPU data (profile {profile_match.group(1)}, {rpu_frames} frames)"
