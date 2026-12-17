@@ -32,7 +32,8 @@ test suite, then `npm run build`. A clean pre-commit alone does not mean CI is
 green.
 
 `docker-publish.yml` invokes that same workflow via `workflow_call` before it
-builds an image, so these four gate releases as well as pull requests.
+builds an image, so these four gate releases as well as pull requests (see
+**Releases and Versioning**).
 
 ### Linting rules that matter
 
@@ -179,6 +180,53 @@ for a webhook to come back around.
   see is not finished until the page describing it says so.
 
 ---
+
+## Releases and Versioning
+
+**Merging to `main` publishes nothing.** `docker-publish.yml` has no push
+trigger: an image and a GitHub Release are cut only when someone runs it.
+Merge PRs freely, Dependabot included, and release a batch when it is ready.
+(Until December 2026 every merge to `main` cut its own release and image;
+merging four PRs in a row once let an older build finish last and become
+`:latest` and the "Latest" release.)
+
+Versions are `MAJOR.MINOR.PATCH` and come **only from git tags**.
+`frontend/package.json`'s `version` is inert.
+
+| Bump    | Effect on `X.Y.Z` | Use for                          |
+| ------- | ----------------- | -------------------------------- |
+| `major` | `(X+1).0.0`       | Breaking change                  |
+| `minor` | `X.(Y+1).0`       | New feature                      |
+| `patch` | `X.Y.(Z+1)`       | Fixes, dependencies, everything else |
+
+The workflow's `bump` input picks one explicitly. Its default, `auto`, is a
+patch unless a commit message since the last release contains the keyword
+`#minor` or `#major` as a standalone word (`#major` wins). The keyword lets a
+PR record its intent at merge time: put it in the squash message of a feature
+or breaking change. Only commit messages are scanned, never files, so writing
+about the keywords here is safe; in a commit *about* the mechanism, refer to
+them indirectly ("hash-minor"). One flagged commit promotes the whole batch.
+
+To release:
+
+```bash
+git fetch --tags origin
+git log --oneline "$(git describe --tags --abbrev=0 origin/main)..origin/main"   # what will ship
+gh workflow run docker-publish.yml --ref main -f bump=auto -f dry_run=true     # preview the version
+gh workflow run docker-publish.yml --ref main -f bump=auto                     # publish
+```
+
+The dry run still runs the full lint/test gate and writes the commit list and
+next version to the run summary. A real run tags the commit and creates the
+release only **after** the image has been pushed, so a failed build leaves no
+tag and uses up no version number. Runs are serialized by a `concurrency`
+group, so two releases can never race. After a release, confirm `:latest`
+is the new image:
+
+```bash
+docker buildx imagetools inspect ghcr.io/sirjmann92/remuxcode:latest  | grep '^Digest'
+docker buildx imagetools inspect ghcr.io/sirjmann92/remuxcode:X.Y.Z   | grep '^Digest'
+```
 
 ## Documentation Is Part of the Change
 
