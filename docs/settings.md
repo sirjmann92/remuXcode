@@ -118,9 +118,15 @@ scratch space at peak, released when the job ends. It does not branch on a Mesa 
 driver produces consistent geometry, only the two probes run. Not applied to `av1_vaapi`, QSV
 or NVENC.
 
-Dolby Vision VAAPI retention is a separate change (PR #122), not implemented by this fix. The
-separate integration follow-up detects padding on DV output and fails the job rather than
-rewriting its injected RPU stream. Repairing padded DV output needs separate validation.
+The repair keeps the HDR10 static metadata in the Matroska header (mastering display colours and
+luminance, MaxCLL/MaxFALL) along with the colour signalling, and the job fails if any of it does
+not read back unchanged.
+
+Dolby Vision retention on VAAPI (Custom Encode → **Keep HDR + DV**) is not repaired. Its output is
+muxed from the raw stream, so on an affected driver the container takes the padded size from the
+stream (for example 1920×1088), and the job's verification fails on the resolution mismatch
+before the original is replaced. If a Dolby Vision job fails that way, run it with software HEVC
+(libx265) instead.
 
 ### Advanced Output Settings
 
