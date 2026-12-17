@@ -72,11 +72,11 @@ jobs:
               # surrounding text — cannot promote a release.
               COMMITS=$(git log "${LATEST_TAG}..HEAD" --pretty=%B)
               if printf '%s' "$COMMITS" | grep -qiE '(^|[^[:alnum:]_])#major([^[:alnum:]_]|$)'; then
-                BUMP=major
+                BUMP="major"
               elif printf '%s' "$COMMITS" | grep -qiE '(^|[^[:alnum:]_])#minor([^[:alnum:]_]|$)'; then
-                BUMP=minor
+                BUMP="minor"
               else
-                BUMP=patch
+                BUMP="patch"
               fi
               echo "bump=auto resolved to: $BUMP"
             fi
