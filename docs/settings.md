@@ -88,6 +88,40 @@ When hardware acceleration is active:
 | VAAPI | Quality | `18` | `21` |
 | NVENC | Quality | `18` | `21` |
 
+#### VAAPI picture-size fix (Mesa older than 26.2)
+
+The AMD VAAPI encoder in Mesa before 26.2 (Debian 13 ships 25.0) pads the encoded picture to the
+hardware alignment but does not tell the player to crop it, so a 1920×1080 source plays with a
+green band at the bottom (1920×1088 coded) and a 1440×1080 source with bands at the bottom and
+right (1472×1088). The Matroska header still says 1080, so ffprobe and most media servers do not
+notice. Mesa 26.2.0 contains the upstream SPS correction (merge request !41997).
+Mesa 26.2 has **not been tested experimentally** here; its coverage of this FFmpeg case is
+inferred from the source code, not from a driver run.
+
+When the active encoder is `hevc_vaapi`, remuXcode therefore compares the decoded picture size
+with the container size after every encode. If they differ it adds the missing crop to the HEVC
+stream **without re-encoding** (extract → `hevc_metadata` bitstream filter → remux) and only
+replaces the original file after checking the track layout and flags, chapter / attachment /
+global-tag counts, corrected picture size, and identical video packet timestamps and flags. If any check fails the job fails and
+the original is untouched.
+
+Cost: an already-consistent file pays only two probes (Matroska headers and one decoded frame):
+no repair directory, remux, rewrite or full packet scan. This was measured at 0.11–0.20 s. A padded
+file is remuxed once. Extraction, timestamp extraction and the crop filter share one source pass
+through a FIFO; only the filtered HEVC stream is stored. Remux and full packet validation still
+need additional reads. The two packet listings run concurrently, without removing either check.
+
+One-run measurements on disposable local copies: 361 MB in 2.30 s, 2.115 GB in 11.48 s (decimal
+units, uncontrolled page cache, local container storage; not representative of a cold HDD or NAS).
+The workaround is I/O-bound and needs approximately twice the encoded file size in additional
+scratch space at peak, released when the job ends. It does not branch on a Mesa version: once the
+driver produces consistent geometry, only the two probes run. Not applied to `av1_vaapi`, QSV
+or NVENC.
+
+Dolby Vision VAAPI retention is a separate change (PR #122), not implemented by this fix. The
+separate integration follow-up detects padding on DV output and fails the job rather than
+rewriting its injected RPU stream. Repairing padded DV output needs separate validation.
+
 ### Advanced Output Settings
 
 | Setting | Description | Default |
