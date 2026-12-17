@@ -69,10 +69,18 @@ jobs:
       # Some tests are genuine integration tests: they run real ffmpeg and
       # ffprobe against tiny fixtures in tests/fixtures/ rather than mocking
       # the subprocess. Without the binaries they fail with a bare ENOENT.
-      - name: Install FFmpeg
+      # mkvtoolnix is needed by tests/test_vaapi_geometry.py, whose end-to-end
+      # tests are skipped (not failed) when mkvmerge is missing.
+      - name: Install FFmpeg and MKVToolNix
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg mkvtoolnix
+          # Fail here rather than silently skipping the geometry end-to-end tests.
+          ffmpeg -hide_banner -encoders | grep -w libx265
+          ffprobe -version
+          mkvmerge --version
+          mkvextract --version
+          mkvpropedit --version
 
       # tests/test_workers.py is a manual script that takes a real media file
       # argument, not a pytest suite -- it errors under plain collection.
