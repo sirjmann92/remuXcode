@@ -112,22 +112,6 @@ def test_failed_step_leaves_original_and_cleans_up(tmp_path):
     assert not (tmp_path / "vaapi-geometry").exists()
 
 
-def test_detect_only_reports_padding_without_touching_the_file(tmp_path):
-    """Outputs that must not be rewritten fail with a clear error instead of being fixed."""
-    mkv = tmp_path / "a.mkv"
-    mkv.write_bytes(b"original")
-    with (
-        patch.object(geom, "_frame_geometry", return_value=((1920, 1088), (0, 0, 0, 0))),
-        patch.object(geom, "_mkv_info", return_value=_INFO),
-        patch.object(geom, "_extract_and_crop") as extract,
-        pytest.raises(geom.VaapiGeometryError, match="cannot be repaired in place"),
-    ):
-        geom.normalize_vaapi_geometry(mkv, tmp_path, detect_only=True)
-    extract.assert_not_called()
-    assert mkv.read_bytes() == b"original"
-    assert not (tmp_path / "vaapi-geometry").exists()
-
-
 def test_missing_tool_is_a_geometry_error():
     """A missing binary must surface as VaapiGeometryError, not a bare FileNotFoundError."""
     with pytest.raises(geom.VaapiGeometryError, match="cannot run"):
@@ -166,8 +150,13 @@ def _run_ok(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True, capture_output=True)  # noqa: S603
 
 
-def _padded_mkv(tmp_path: Path, coded: str, declared: tuple[int, int]) -> Path:
-    """Build what hevc_vaapi writes: a *coded*-sized SPS inside a *declared*-sized Matroska file."""
+def _padded_mkv(
+    tmp_path: Path, coded: str, declared: tuple[int, int], video_opts: tuple[str, ...] = ()
+) -> Path:
+    """Build what hevc_vaapi writes: a *coded*-sized SPS inside a *declared*-sized Matroska file.
+
+    *video_opts* are extra mkvmerge options for the video track (e.g. HDR10 metadata).
+    """
     raw = tmp_path / "raw.hevc"
     audio = tmp_path / "a.mka"
     src = tmp_path / "padded.mkv"
@@ -184,7 +173,7 @@ def _padded_mkv(tmp_path: Path, coded: str, declared: tuple[int, int]) -> Path:
             "-c:a", "aac", "-metadata:s:a:0", "language=eng", str(audio),
         ]
     )  # fmt: skip
-    _run_ok(["mkvmerge", "-o", str(src), "--language", "0:jpn", str(raw), str(audio)])
+    _run_ok(["mkvmerge", "-o", str(src), "--language", "0:jpn", *video_opts, str(raw), str(audio)])
     _run_ok(
         [
             "mkvpropedit", str(src), "--edit", "track:v1",
@@ -381,3 +370,94 @@ def test_converter_failure_preserves_source_and_never_publishes(tmp_path, error)
     assert "gate failed" in result.error or "disk error" in result.error
     assert source.read_bytes() == b"original library file"
     assert not (tmp_path / ".remuxcode-temp-fail-safe").exists()
+
+
+# HDR10 static metadata as the app's hevc_vaapi output carries it in the
+# Matroska header (values from a real encode).
+_HDR10_OPTS = (
+    "--colour-matrix-coefficients", "0:9",
+    "--colour-primaries", "0:9",
+    "--colour-transfer-characteristics", "0:16",
+    "--chromaticity-coordinates", "0:0.68,0.32,0.265,0.69,0.15,0.06",
+    "--white-colour-coordinates", "0:0.3127,0.329",
+    "--max-luminance", "0:4000",
+    "--min-luminance", "0:0.005",
+    "--max-content-light", "0:1353",
+    "--max-frame-light", "0:135",
+)  # fmt: skip
+_HDR10_KEYS = (
+    "chromaticity_coordinates",
+    "white_color_coordinates",
+    "max_luminance",
+    "min_luminance",
+    "max_content_light",
+    "max_frame_light",
+    "color_primaries",
+    "color_transfer_characteristics",
+    "color_matrix_coefficients",
+)
+
+
+def _video_props(path: Path) -> dict:
+    proc = subprocess.run(  # noqa: S603
+        ["mkvmerge", "-J", str(path)], check=True, capture_output=True, text=True
+    )
+    track = next(t for t in json.loads(proc.stdout)["tracks"] if t["type"] == "video")
+    return track["properties"]
+
+
+@pytest.mark.skipif(not _HAVE_TOOLS, reason="needs ffmpeg (libx265) and mkvtoolnix")
+def test_repair_keeps_hdr10_container_metadata(tmp_path):
+    """Mastering display and MaxCLL/MaxFALL in the Matroska header survive the remux."""
+    mkv = _padded_mkv(tmp_path, "1920x1088", (1920, 1080), _HDR10_OPTS)
+    before = _video_props(mkv)
+    assert all(key in before for key in _HDR10_KEYS)  # the fixture really carries them
+
+    assert geom.normalize_vaapi_geometry(mkv, tmp_path) is True
+
+    after = _video_props(mkv)
+    assert {k: after.get(k) for k in _HDR10_KEYS} == {k: before[k] for k in _HDR10_KEYS}
+    assert _probe(mkv, "frame=width,height") == "1920,1080"
+
+
+def test_verify_rejects_lost_hdr10_metadata(tmp_path):
+    """A remux that drops container HDR metadata never replaces the encoder output."""
+    hdr = {"pixel_dimensions": "1920x1080", "max_luminance": 4000.0, "max_content_light": 1353}
+    src = {"tracks": [{"id": 0, "type": "video", "codec": "HEVC", "properties": hdr}]}
+    lost = {
+        "tracks": [
+            {
+                "id": 0,
+                "type": "video",
+                "codec": "HEVC",
+                "properties": {"pixel_dimensions": "1920x1080", "max_luminance": 4000.0},
+            }
+        ]
+    }
+    with (
+        patch.object(geom, "_mkv_info", return_value=lost),
+        patch.object(geom, "_decoded_size") as decoded,
+        pytest.raises(geom.VaapiGeometryError, match="max_content_light"),
+    ):
+        geom._verify(src, tmp_path / "a.mkv", tmp_path / "b.mkv", (1920, 1080), None)
+    decoded.assert_not_called()  # fails before any further probing
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "same"),
+    [
+        (0.005, 0.004999999888241291, True),  # ffmpeg float64 vs mkvmerge float32 (real file)
+        ("0.68,0.32,0.265,0.69,0.15,0.06", "0.68,0.32,0.265,0.69,0.15,0.06", True),
+        ("0.3127,0.329", "0.312699991,0.328999996", True),
+        (4000.0, 4000, True),
+        (None, None, True),
+        (0.005, 0.0055, False),  # a real change
+        (1353, 1000, False),
+        ("0.3127,0.329", "0.3127", False),
+        (0.005, None, False),  # dropped
+        ("1,1", "1,2", False),
+    ],
+)
+def test_hdr_values_compare_at_float32_precision(a, b, same):
+    """The metadata gate tolerates float32 storage but not a changed or missing value."""
+    assert geom._same_value(a, b) is same

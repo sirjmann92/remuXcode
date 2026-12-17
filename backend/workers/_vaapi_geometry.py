@@ -36,6 +36,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -53,13 +54,23 @@ _STEP_TIMEOUT = 4 * 3600
 _POLL_SECONDS = 0.05
 
 # Video properties mkvmerge cannot read back from a raw HEVC stream, copied
-# from the encoder output so players see the same colour signalling.
+# from the encoder output (``mkvmerge -J`` name -> mkvmerge option) so players
+# see the same colour signalling and HDR10 static metadata.  The mastering
+# display and content light level entries matter: the in-band SEI survives the
+# bitstream crop, but media servers and some players read the Matroska values.
+# _verify() requires every one of these to read back unchanged.
 _COLOUR_OPTIONS = (
     ("color_range", "--colour-range"),
     ("color_matrix_coefficients", "--colour-matrix-coefficients"),
     ("color_primaries", "--colour-primaries"),
     ("color_transfer_characteristics", "--colour-transfer-characteristics"),
     ("chroma_siting", "--chroma-siting"),
+    ("chromaticity_coordinates", "--chromaticity-coordinates"),
+    ("white_color_coordinates", "--white-colour-coordinates"),
+    ("max_luminance", "--max-luminance"),
+    ("min_luminance", "--min-luminance"),
+    ("max_content_light", "--max-content-light"),
+    ("max_frame_light", "--max-frame-light"),
 )
 
 
@@ -338,13 +349,11 @@ def normalize_vaapi_geometry(
     *,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str, str, str], None] | None = None,
-    detect_only: bool = False,
 ) -> bool:
     """Make the coded picture size of *mkv* equal to its Matroska size, without re-encoding.
 
     Returns True when the file was rewritten, False when it was already
-    consistent (this costs two cheap probes and nothing else).  With ``detect_only``
-    a padded file raises instead of being rewritten.  On any failure a
+    consistent (this costs two cheap probes and nothing else).  On any failure a
     :class:`VaapiGeometryError` is raised and *mkv* is left untouched; the
     file is only replaced (atomically, it lives in the same directory tree as
     *work_dir*) after every gate has passed.
@@ -370,13 +379,6 @@ def normalize_vaapi_geometry(
     crop = compute_crop(coded, existing, (pixel_w, pixel_h))
     if crop is None:
         return False  # fast path: nothing was padded, nothing else is touched
-    if detect_only:
-        # For outputs this module must not rewrite (e.g. Dolby Vision, whose RPUs
-        # are injected into the raw stream): report the defect, change nothing.
-        raise VaapiGeometryError(
-            f"the encoded picture has VA-API padding (crop right={crop[0]} "
-            f"bottom={crop[1]}) and this output type cannot be repaired in place"
-        )
     _log(
         f"VA-API padding detected (crop right={crop[0]} bottom={crop[1]}); "
         "fixing the bitstream, no re-encode"
@@ -435,6 +437,27 @@ def normalize_vaapi_geometry(
     return True
 
 
+def _same_value(a: Any, b: Any) -> bool:
+    """Equal, or numerically equal to float32 precision.
+
+    Matroska stores luminance and chromaticity as floats: ffmpeg writes 64-bit
+    (0.005) where mkvmerge writes 32-bit (0.004999999888), so an exact compare
+    would reject every HDR repair.  Coordinates are comma-separated lists.
+    """
+    if a == b:
+        return True
+    if a is None or b is None:
+        return False
+    try:
+        xs = [float(v) for v in str(a).split(",")]
+        ys = [float(v) for v in str(b).split(",")]
+    except ValueError:
+        return False
+    return len(xs) == len(ys) and all(
+        math.isclose(x, y, rel_tol=1e-6, abs_tol=1e-9) for x, y in zip(xs, ys, strict=True)
+    )
+
+
 def _verify(
     src: dict[str, Any],
     src_path: Path,
@@ -453,6 +476,14 @@ def _verify(
         _track_signature(t) for t in src.get("tracks", [])
     ]:
         raise VaapiGeometryError("track layout or flags changed")
+    src_videos = [t for t in src.get("tracks", []) if t.get("type") == "video"]
+    src_props = src_videos[0].get("properties", {}) if src_videos else {}
+    new_props = new_videos[0].get("properties", {})
+    lost = [
+        key for key, _ in _COLOUR_OPTIONS if not _same_value(src_props.get(key), new_props.get(key))
+    ]
+    if lost:
+        raise VaapiGeometryError(f"colour/HDR metadata changed: {', '.join(lost)}")
     for key in ("attachments", "chapters", "global_tags"):
         if len(new.get(key, [])) != len(src.get(key, [])):
             raise VaapiGeometryError(f"{key} changed")
