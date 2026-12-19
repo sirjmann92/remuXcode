@@ -23,6 +23,7 @@ _NO_CROP = (0, 0, 0, 0)
 @pytest.mark.parametrize(
     ("coded", "existing", "container", "expected"),
     [
+        ((1920, 816), (0, 0, 0, 4), (1920, 804), (0, 12)),  # 812 visible, 4 already cropped
         ((1920, 1088), _NO_CROP, (1920, 1080), (0, 8)),  # typical 1080p
         ((1472, 1088), _NO_CROP, (1440, 1080), (32, 8)),  # 4:3 1080p: right and bottom
         ((896, 480), (0, 2, 0, 0), (854, 480), (42, 0)),  # driver kept a 2-column window
@@ -236,6 +237,36 @@ def test_padding_is_removed_without_reencoding(tmp_path, coded, declared):
     assert geom.normalize_vaapi_geometry(mkv, tmp_path) is False
 
 
+@pytest.mark.skipif(not _HAVE_TOOLS, reason="needs ffmpeg and mkvtoolnix")
+def test_partial_bottom_crop_on_short_vaapi_stream(tmp_path, monkeypatch):
+    """Repair a real partial window even if extraction finishes before FFmpeg starts."""
+    # Eight synthetic blue frames encoded on radeonsi (Mesa 25.0.7) with
+    # hevc_vaapi, P010 and CQP 21. The container and hvcC say 1920x804,
+    # but the in-band SPS codes 816 rows with four already cropped.
+    mkv = tmp_path / "short.mkv"
+    shutil.copyfile(Path(__file__).parent / "fixtures" / "vaapi_1920x804.mkv", mkv)
+    assert _probe(mkv, "stream=width,height") == "1920,804"
+    assert _probe(mkv, "frame=width,height") == "1920,812"
+    assert geom._frame_geometry(mkv, None) == ((1920, 816), (0, 0, 0, 4))
+
+    real_popen = subprocess.Popen
+
+    def finish_extraction_first(cmd, **kwargs):
+        proc = real_popen(cmd, **kwargs)
+        if cmd[0] == "mkvextract":
+            # The entire elementary stream fits in a pipe buffer.
+            assert proc.wait(timeout=5) == 0
+        return proc
+
+    monkeypatch.setattr(geom, "_STEP_TIMEOUT", 3)
+    with patch.object(geom.subprocess, "Popen", side_effect=finish_extraction_first):
+        assert geom.normalize_vaapi_geometry(mkv, tmp_path) is True
+
+    assert _probe(mkv, "frame=width,height") == "1920,804"
+    assert geom._frame_geometry(mkv, None) == ((1920, 816), (0, 0, 0, 12))
+    assert geom.normalize_vaapi_geometry(mkv, tmp_path) is False
+
+
 @pytest.mark.skipif(not _HAVE_TOOLS, reason="needs ffmpeg (libx265) and mkvtoolnix")
 def test_cancelled_repair_leaves_the_original_untouched(tmp_path):
     """A cancel set before the repair starts stops it without touching the file."""
@@ -272,7 +303,7 @@ def test_failure_during_the_pipeline_leaves_the_original_untouched(tmp_path):
 
 @pytest.mark.parametrize("missing", ["mkvextract", "ffmpeg"])
 def test_pipeline_spawn_failure_reaps_started_child(tmp_path, missing):
-    """A spawn failure never leaves an extractor blocked on its FIFO."""
+    """A spawn failure never leaves an extractor blocked on its pipe."""
     child = MagicMock()
     child.poll.return_value = None
 
@@ -418,6 +449,16 @@ def test_repair_keeps_hdr10_container_metadata(tmp_path):
     after = _video_props(mkv)
     assert {k: after.get(k) for k in _HDR10_KEYS} == {k: before[k] for k in _HDR10_KEYS}
     assert _probe(mkv, "frame=width,height") == "1920,1080"
+
+
+def test_verify_reports_wrong_pixel_dimensions(tmp_path):
+    """Report the expected and actual sizes if the remux still contains padding."""
+    wrong = {"tracks": [{"type": "video", "properties": {"pixel_dimensions": "1920x808"}}]}
+    with (
+        patch.object(geom, "_mkv_info", return_value=wrong),
+        pytest.raises(geom.VaapiGeometryError, match="expected 1920x804, got 1920x808"),
+    ):
+        geom._verify({}, tmp_path / "a.mkv", tmp_path / "b.mkv", (1920, 804), None)
 
 
 def test_verify_rejects_lost_hdr10_metadata(tmp_path):

@@ -105,10 +105,16 @@ replaces the original file after checking the track layout and flags, chapter / 
 global-tag counts, corrected picture size, and identical video packet timestamps and flags. If any check fails the job fails and
 the original is untouched.
 
+The repair sets the **total** crop, including any rows or columns already hidden by the driver.
+For example, a 1920×804 video can have 816 coded rows with 4 already hidden, leaving 812 visible.
+The repair sets the bottom crop to 12 rows. The job log shows the coded size, existing crop,
+target size and total crop so you can check the calculation.
+
 Cost: an already-consistent file pays only two probes (Matroska headers and one decoded frame):
 no repair directory, remux, rewrite or full packet scan. This was measured at 0.11–0.20 s. A padded
 file is remuxed once. Extraction, timestamp extraction and the crop filter share one source pass
-through a FIFO; only the filtered HEVC stream is stored. Remux and full packet validation still
+through a pipe opened before extraction starts. This also handles short clips where extraction
+finishes before FFmpeg starts reading. Only the filtered HEVC stream is stored. Remux and full packet validation still
 need additional reads. The two packet listings run concurrently, without removing either check.
 
 One-run measurements on disposable local copies: 361 MB in 2.30 s, 2.115 GB in 11.48 s (decimal
