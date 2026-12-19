@@ -88,6 +88,11 @@ When hardware acceleration is active:
 | VAAPI | Quality | `18` | `21` |
 | NVENC | Quality | `18` | `21` |
 
+With multiple GPUs, remuXcode tests the render devices visible inside the container in sorted
+order for each VAAPI encoder. HEVC and AV1 each use the first device that passes their test.
+Dolby Vision retention uses the same device as standard HEVC. To restrict VAAPI to one GPU,
+expose only its render device to the container.
+
 #### VAAPI picture-size fix (Mesa older than 26.2)
 
 The AMD VAAPI encoder in Mesa before 26.2 (Debian 13 ships 25.0) pads the encoded picture to the
