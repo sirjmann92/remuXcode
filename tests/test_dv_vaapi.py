@@ -211,6 +211,32 @@ def test_encode_command_keeps_one_frame_per_input_frame():
     cmd = _encode_cmd()
     assert cmd[cmd.index("-fps_mode") + 1] == "passthrough"
     assert "-r" not in cmd
+    assert "fps=" not in cmd[cmd.index("-filter:v:0") + 1]
+
+
+def test_software_dolby_vision_rate_for_container_and_raw_base_layer():
+    """Retain the source rate and keep the raw Profile 7 base layer on its separate path."""
+    worker = _converter(hw_accel="none")
+    video = _video(frame_rate="24000/1001")
+    cmd = worker._build_ffmpeg_command(
+        "in.mkv", "out.mkv", ContentType.LIVE_ACTION, video, dv_passthrough=True
+    )
+    assert cmd[cmd.index("-vf") + 1].startswith("fps=fps=24000/1001,")
+    assert cmd[cmd.index("-fps_mode") + 1] == "passthrough"
+    assert cmd[cmd.index("-dolbyvision") + 1] == "1"
+    assert "-r" not in cmd
+
+    raw = worker._build_ffmpeg_command(
+        "in.mkv",
+        "out.mkv",
+        ContentType.LIVE_ACTION,
+        video,
+        dv_passthrough=True,
+        dv_bl_input="base.hevc",
+    )
+    assert raw[raw.index("-framerate") + 1] == "24000/1001"
+    assert raw[raw.index("-fps_mode") + 1] == "cfr"
+    assert raw[raw.index("-r") + 1] == "24000/1001"
 
 
 def test_encode_command_uses_10_bit_surface_and_source_colour_tags():
