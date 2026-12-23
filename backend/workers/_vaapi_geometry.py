@@ -259,13 +259,12 @@ def _extract_and_crop(
 ) -> tuple[Path, Path]:
     """Extract the video stream and its timestamps, adding the crop on the fly.
 
-    ``mkvextract`` writes the raw HEVC stream into a FIFO that ``ffmpeg``
+    ``mkvextract`` writes the raw HEVC stream into a pipe that ``ffmpeg``
     reads through ``hevc_metadata`` into ``fixed.hevc``: the stream is read
     and written once and no raw copy is stored.  Timestamps are extracted in
     the same ``mkvextract`` run, so the source is scanned a single time.
     """
-    fifo, fixed, stamps = work / "raw.fifo", work / "fixed.hevc", work / "ts.txt"
-    os.mkfifo(fifo)
+    fixed, stamps = work / "fixed.hevc", work / "ts.txt"
     crop_right, crop_bottom = crop
     extractor = None
     with (
@@ -273,40 +272,48 @@ def _extract_and_crop(
         (work / "ffmpeg.log").open("wb") as ff_log,
     ):
         try:
-            extractor = subprocess.Popen(  # noqa: S603
-                [
-                    "mkvextract",
-                    str(mkv),
-                    "tracks",
-                    f"{track_id}:{fifo}",
-                    "timestamps_v2",
-                    f"{track_id}:{stamps}",
-                ],  # fmt: skip
-                stdout=ex_log,
-                stderr=subprocess.STDOUT,
-            )
-            cropper = subprocess.Popen(  # noqa: S603
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-y",
-                    "-f",
-                    "hevc",
-                    "-i",
-                    str(fifo),
-                    "-c",
-                    "copy",
-                    "-bsf:v",
-                    f"hevc_metadata=crop_right={crop_right}:crop_bottom={crop_bottom}",
-                    "-f",
-                    "hevc",
-                    str(fixed),
-                ],  # fmt: skip
-                stdout=subprocess.DEVNULL,
-                stderr=ff_log,
-            )
+            # mkvextract opens its output read/write. With a named FIFO it can
+            # finish a short stream before FFmpeg opens the reader, losing all
+            # data and leaving FFmpeg waiting for another writer. Keep the read
+            # end open from the start and close both parent copies after spawn.
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb"):
+                extractor = subprocess.Popen(  # noqa: S603
+                    [
+                        "mkvextract",
+                        str(mkv),
+                        "tracks",
+                        f"{track_id}:/dev/fd/{writer}",
+                        "timestamps_v2",
+                        f"{track_id}:{stamps}",
+                    ],  # fmt: skip
+                    pass_fds=(writer,),
+                    stdout=ex_log,
+                    stderr=subprocess.STDOUT,
+                )
+                cropper = subprocess.Popen(  # noqa: S603
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-nostdin",
+                        "-y",
+                        "-f",
+                        "hevc",
+                        "-i",
+                        "pipe:0",
+                        "-c",
+                        "copy",
+                        "-bsf:v",
+                        f"hevc_metadata=crop_right={crop_right}:crop_bottom={crop_bottom}",
+                        "-f",
+                        "hevc",
+                        str(fixed),
+                    ],  # fmt: skip
+                    stdin=source,
+                    stdout=subprocess.DEVNULL,
+                    stderr=ff_log,
+                )
         except OSError as exc:
             if extractor is not None:
                 _stop(extractor)
@@ -321,7 +328,7 @@ def _extract_and_crop(
                     break
                 if cancel_event is not None and cancel_event.is_set():
                     raise CancelledError("Job cancelled by user")
-                # If one side fails the other would block forever on the FIFO.
+                # If one side fails the other would block forever on the pipe.
                 if extract_rc not in (None, 0, 1) or crop_rc not in (None, 0):
                     break
                 if time.monotonic() - started > _STEP_TIMEOUT:
@@ -339,7 +346,6 @@ def _extract_and_crop(
         raise VaapiGeometryError(f"hevc_metadata failed: {ff_out[-300:]}")
     if extract_rc not in (0, 1):
         raise VaapiGeometryError(f"mkvextract failed: {ex_out[-300:]}")
-    fifo.unlink()
     return fixed, stamps
 
 
@@ -380,8 +386,9 @@ def normalize_vaapi_geometry(
     if crop is None:
         return False  # fast path: nothing was padded, nothing else is touched
     _log(
-        f"VA-API padding detected (crop right={crop[0]} bottom={crop[1]}); "
-        "fixing the bitstream, no re-encode"
+        f"VA-API padding detected (coded {coded[0]}x{coded[1]}, "
+        f"existing crop right={existing[1]} bottom={existing[3]}, target {pixel_w}x{pixel_h}); "
+        f"setting total crop right={crop[0]} bottom={crop[1]}, no re-encode"
     )
 
     work = work_dir / "vaapi-geometry"
@@ -468,17 +475,19 @@ def _verify(
     """Raise unless *out_path* is the same media as *src_path* with the padding removed."""
     new = _mkv_info(out_path, cancel_event)
     new_videos = [t for t in new.get("tracks", []) if t.get("type") == "video"]
-    if not new_videos or new_videos[0].get("properties", {}).get(
-        "pixel_dimensions"
-    ) != "{}x{}".format(*pixel_size):
-        raise VaapiGeometryError("fixed file has the wrong pixel dimensions")
+    new_props = new_videos[0].get("properties", {}) if new_videos else {}
+    expected = "{}x{}".format(*pixel_size)
+    actual = new_props.get("pixel_dimensions")
+    if actual != expected:
+        raise VaapiGeometryError(
+            f"fixed file has the wrong pixel dimensions (expected {expected}, got {actual})"
+        )
     if [_track_signature(t) for t in new.get("tracks", [])] != [
         _track_signature(t) for t in src.get("tracks", [])
     ]:
         raise VaapiGeometryError("track layout or flags changed")
     src_videos = [t for t in src.get("tracks", []) if t.get("type") == "video"]
     src_props = src_videos[0].get("properties", {}) if src_videos else {}
-    new_props = new_videos[0].get("properties", {})
     lost = [
         key for key, _ in _COLOUR_OPTIONS if not _same_value(src_props.get(key), new_props.get(key))
     ]

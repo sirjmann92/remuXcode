@@ -26,7 +26,7 @@ from backend.utils.ffprobe import (
     subtitle_is_unreadable,
     subtitle_needs_transcode,
 )
-from backend.utils.hwaccel import HWAccelCaps, resolve_encoder
+from backend.utils.hwaccel import HWAccelCaps, detect_hw_capabilities, resolve_encoder
 from backend.workers import _dv_vaapi
 from backend.workers._progress import ffmpeg_error_summary, run_ffmpeg_with_progress
 from backend.workers._safe_move import safe_replace, wait_for_output_file
@@ -144,6 +144,20 @@ class VideoConverter:
         self.anime_detector = anime_detector or AnimeDetector()
         self.get_volume_root = get_volume_root or (lambda _: tempfile.gettempdir())
         self.affinity_fn = affinity_fn
+
+    def _get_hw_caps(self) -> HWAccelCaps | None:
+        """Resolve and retain hardware capabilities when needed."""
+        if self.hw_caps is None and self.hw_accel != "none":
+            self.hw_caps = detect_hw_capabilities()
+        return self.hw_caps
+
+    def _get_vaapi_device(self, encoder: str) -> str:
+        """Return the render device validated for this VAAPI encoder."""
+        caps = self._get_hw_caps()
+        device = caps.vaapi_devices.get(encoder) if caps else None
+        if not device:
+            raise RuntimeError(f"No validated VAAPI device for {encoder}")
+        return device
 
     @property
     def target_codec(self) -> str:
@@ -321,7 +335,7 @@ class VideoConverter:
             content_type = ContentType.LIVE_ACTION
 
         codec_label = "AV1" if codec_to == "av1" else "HEVC"
-        encoder = resolve_encoder(codec_to, self.hw_accel, self.hw_caps)
+        encoder = resolve_encoder(codec_to, self.hw_accel, self._get_hw_caps())
         hw_label = ""
         if encoder not in ("libx265", "libsvtav1"):
             method = encoder.split("_")[-1].upper()
@@ -828,7 +842,7 @@ class VideoConverter:
         Profile 8.1; video is read from it while audio/subs/chapters come
         from the original input_file.
         """
-        encoder = resolve_encoder(self.target_codec, self.hw_accel, self.hw_caps)
+        encoder = resolve_encoder(self.target_codec, self.hw_accel, self._get_hw_caps())
 
         # HW-accelerated encoders
         if encoder == "hevc_qsv":
@@ -1879,9 +1893,7 @@ class VideoConverter:
         aligned; timing is re-applied at mux time from the source frame rate.
         """
         quality, _framerate = self._get_quality_params(content_type, "hevc_vaapi", encode_options)
-        device = "/dev/dri/renderD128"
-        if self.hw_caps and self.hw_caps.render_devices:
-            device = self.hw_caps.render_devices[0]
+        device = self._get_vaapi_device("hevc_vaapi")
 
         cmd = [
             "ffmpeg",
@@ -1947,9 +1959,7 @@ class VideoConverter:
         """
         encoder = "hevc_vaapi" if codec == "hevc" else "av1_vaapi"
         quality, framerate = self._get_quality_params(content_type, encoder, encode_options)
-        device = "/dev/dri/renderD128"
-        if self.hw_caps and self.hw_caps.render_devices:
-            device = self.hw_caps.render_devices[0]
+        device = self._get_vaapi_device(encoder)
 
         # When stripping HDR → SDR the output is 8-bit regardless of config.
         strip_hdr = bool(encode_options and encode_options.get("strip_hdr"))
