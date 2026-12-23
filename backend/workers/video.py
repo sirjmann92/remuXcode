@@ -1250,6 +1250,10 @@ class VideoConverter:
 
         # DV HEVC streams embed RPU SEI NAL units that may be malformed;
         # ignore_err skips bad data without aborting the decode.
+        # -fflags +igndts is intentionally omitted: it discards container
+        # timestamps, which the fps filter and -fps_mode passthrough rely on
+        # (under the old -fps_mode cfr path it filled timing gaps with
+        # duplicate frames and eventually deadlocked SVT-AV1).
         cmd.extend(["-err_detect", "ignore_err"])
 
         if dv_bl_input:
@@ -1461,6 +1465,10 @@ class VideoConverter:
 
         # DV HEVC streams embed RPU SEI NAL units that may be malformed;
         # ignore_err skips bad data without aborting the decode.
+        # -fflags +igndts is intentionally omitted: it discards container
+        # timestamps, which the fps filter and -fps_mode passthrough rely on
+        # (under the old -fps_mode cfr path it filled timing gaps with
+        # duplicate frames and eventually deadlocked SVT-AV1).
         cmd.extend(["-err_detect", "ignore_err"])
 
         cmd.extend(

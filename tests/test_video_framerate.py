@@ -10,6 +10,7 @@ import pytest
 from backend.utils.anime_detect import ContentType
 from backend.utils.config import VideoConfig
 from backend.utils.ffprobe import FFProbe
+from backend.utils.hwaccel import HWAccelCaps
 from backend.workers.video import VideoConverter
 
 
@@ -116,7 +117,9 @@ def test_cfr_fills_gap_after_first_frame(tmp_path: Path, aac_preroll: Path):
 @pytest.mark.parametrize("method", ["qsv", "vaapi", "nvenc"])
 def test_hardware_resamples_before_upload(method: str):
     """Use the configured rate on CPU frames, then pass the CFR timestamps through."""
-    worker = VideoConverter(config=VideoConfig(live_action_framerate="30"))
+    # Hardware builders need a probe-validated VAAPI device since #131.
+    caps = HWAccelCaps(vaapi_devices={"hevc_vaapi": "/dev/dri/renderD128"})
+    worker = VideoConverter(config=VideoConfig(live_action_framerate="30"), hw_caps=caps)
     builder = getattr(worker, f"_build_{method}_command")
     cmd = builder("input.mkv", "output.mkv", ContentType.LIVE_ACTION)
     filters = cmd[cmd.index("-filter:v:0") + 1].split(",")
