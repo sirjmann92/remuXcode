@@ -114,6 +114,7 @@ def _converter(hw_accel: str = "vaapi", **config) -> VideoConverter:
         render_devices=["/dev/dri/renderD128"],
         vaapi_available=True,
         hevc_encoders=["hevc_vaapi", "libx265"],
+        vaapi_devices={"hevc_vaapi": "/dev/dri/renderD128"},
     )
     return VideoConverter(config=cfg, hw_accel=hw_accel, hw_caps=caps)
 
@@ -238,7 +239,12 @@ def test_encode_command_crf_override_sets_qp():
 def test_encode_command_uses_detected_render_device():
     """The detected render device is used rather than a hard-coded one."""
     conv = _converter()
-    conv.hw_caps = HWAccelCaps(render_devices=["/dev/dri/renderD129"])
+    conv.hw_caps = HWAccelCaps(
+        render_devices=["/dev/dri/renderD128", "/dev/dri/renderD129"],
+        vaapi_available=True,
+        hevc_encoders=["hevc_vaapi", "libx265"],
+        vaapi_devices={"hevc_vaapi": "/dev/dri/renderD129"},
+    )
     cmd = _encode_cmd(conv)
     assert "vaapi=hw:/dev/dri/renderD129" in cmd
 

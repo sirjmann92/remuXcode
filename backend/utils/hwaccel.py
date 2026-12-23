@@ -35,6 +35,7 @@ class HWAccelCaps:
     nvenc_available: bool = False
     hevc_encoders: list[str] = field(default_factory=list)
     av1_encoders: list[str] = field(default_factory=list)
+    vaapi_devices: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         """Serialise for the API."""
@@ -136,18 +137,23 @@ def detect_hw_capabilities(*, force: bool = False) -> HWAccelCaps:
     # 4. Same for VAAPI: compiled-in is not the same as supported.  E.g. AMD
     # Vega/Lucienne APUs (radeonsi) encode HEVC but not AV1, and a missing
     # VA driver makes every VAAPI encoder fail at device init.
-    if caps.vaapi_available and not caps.render_devices:
-        caps.vaapi_available = False
-        caps.hevc_encoders = [e for e in caps.hevc_encoders if "_vaapi" not in e]
-        caps.av1_encoders = [e for e in caps.av1_encoders if "_vaapi" not in e]
-    elif caps.vaapi_available:
-        device = caps.render_devices[0]
+    # Different GPUs can support different codecs. Remember the first
+    # successful node for each encoder so the job uses the device we tested.
+    if caps.vaapi_available:
         for enc_list in (caps.hevc_encoders, caps.av1_encoders):
             for enc in list(enc_list):
-                if enc.endswith("_vaapi") and not _test_vaapi_encoder(enc, device):
-                    logger.info("%s encode test failed — removing from available encoders", enc)
+                if not enc.endswith("_vaapi"):
+                    continue
+
+                for device in caps.render_devices:
+                    if _test_vaapi_encoder(enc, device):
+                        caps.vaapi_devices[enc] = device
+                        logger.info("%s validated on %s", enc, device)
+                        break
+                else:
+                    logger.info("%s encode test failed on all render devices", enc)
                     enc_list.remove(enc)
-        caps.vaapi_available = any("_vaapi" in e for e in caps.hevc_encoders + caps.av1_encoders)
+        caps.vaapi_available = bool(caps.vaapi_devices)
 
     # NVENC requires an NVIDIA GPU — the encoder may be compiled in but unusable
     if caps.nvenc_available and caps.gpu_vendor != "nvidia":
