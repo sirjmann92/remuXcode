@@ -68,6 +68,11 @@ cat config/.api_key
 | **Preset** | SVT-AV1 preset 0–13. Lower = slower/better. | `4` | `5` |
 | **Framerate** | Force output framerate. Leave blank for auto. | `24000/1001` | *(blank)* |
 
+Standard encodes use a constant frame rate, using the configured rate or the detected source
+rate when the setting is blank. The first video timestamp is rounded to that frame grid. Audio
+that starts earlier is copied without inserting extra frames before the video starts. Changing
+the rate or filling gaps within variable-rate video can still duplicate or drop frames.
+
 ### Hardware Acceleration
 
 | Setting | Description |

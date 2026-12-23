@@ -951,6 +951,16 @@ class VideoConverter:
         ]
 
     @staticmethod
+    def _cfr_rate(framerate: str, video: VideoStream | None) -> str:
+        """Choose the fps filter rate used by the single-input encode paths."""
+        if framerate:
+            return framerate
+        if video and video.is_dolby_vision and video.frame_rate not in ("", "0/1"):
+            return video.frame_rate
+        # Match FFmpeg's 25 fps CFR fallback for sources with no detectable rate.
+        return "'if(gt(source_fps,0),source_fps,25)'"
+
+    @staticmethod
     def _build_sw_vf_filter(
         pix_fmt: str,
         framerate: str,
@@ -1240,11 +1250,10 @@ class VideoConverter:
 
         # DV HEVC streams embed RPU SEI NAL units that may be malformed;
         # ignore_err skips bad data without aborting the decode.
-        # -fflags+igndts is intentionally omitted: it destroys container
-        # timestamp info, causing FRAME_RATE in setpts to fall back to 25 fps
-        # and -fps_mode cfr to fill timing gaps with duplicate frames,
-        # eventually deadlocking the SVT-AV1 pipeline.
-        is_dv_source = bool(video and video.is_dolby_vision)
+        # -fflags +igndts is intentionally omitted: it discards container
+        # timestamps, which the fps filter and -fps_mode passthrough rely on
+        # (under the old -fps_mode cfr path it filled timing gaps with
+        # duplicate frames and eventually deadlocked SVT-AV1).
         cmd.extend(["-err_detect", "ignore_err"])
 
         if dv_bl_input:
@@ -1328,7 +1337,7 @@ class VideoConverter:
         # filter graph and causes "Impossible to convert" errors on some files.
         vf_args = self._build_sw_vf_filter(
             self.config.pix_fmt,
-            framerate,
+            framerate if dv_bl_input else self._cfr_rate(framerate, video),
             encode_options=encode_options,
             video=video,
             deinterlace=self.config.deinterlace and bool(video and video.is_interlaced),
@@ -1347,14 +1356,17 @@ class VideoConverter:
             ]
         )
 
-        cmd.extend(["-fps_mode", "cfr"])
-        if framerate:
-            cmd.extend(["-r", framerate])
-        elif is_dv_source and video and video.frame_rate and video.frame_rate != "0/1":
-            # DV sources often lack a declared frame rate in stream headers;
-            # without an explicit -r, -fps_mode cfr's implicit fps filter falls
-            # back to 25 fps, causing duplicate frames and pipeline deadlock.
-            cmd.extend(["-r", video.frame_rate])
+        if dv_bl_input:
+            # The extracted Profile 7 base layer has its own synthetic timeline.
+            cmd.extend(["-fps_mode", "cfr"])
+            if framerate:
+                cmd.extend(["-r", framerate])
+            elif video and video.frame_rate and video.frame_rate != "0/1":
+                cmd.extend(["-r", video.frame_rate])
+        else:
+            # The fps filter establishes CFR at the first video PTS. A second
+            # CFR pass would pad from zero when copied audio starts earlier.
+            cmd.extend(["-fps_mode", "passthrough"])
 
         # Clear stale video stream tags from source MKV
         cmd.extend(self._clear_video_stream_tags())
@@ -1453,11 +1465,10 @@ class VideoConverter:
 
         # DV HEVC streams embed RPU SEI NAL units that may be malformed;
         # ignore_err skips bad data without aborting the decode.
-        # -fflags+igndts is intentionally omitted: it destroys container
-        # timestamp info, causing FRAME_RATE in setpts to fall back to 25 fps
-        # and -fps_mode cfr to fill timing gaps with duplicate frames,
-        # eventually deadlocking the SVT-AV1 pipeline.
-        is_dv_source = bool(video and video.is_dolby_vision)
+        # -fflags +igndts is intentionally omitted: it discards container
+        # timestamps, which the fps filter and -fps_mode passthrough rely on
+        # (under the old -fps_mode cfr path it filled timing gaps with
+        # duplicate frames and eventually deadlocked SVT-AV1).
         cmd.extend(["-err_detect", "ignore_err"])
 
         cmd.extend(
@@ -1494,7 +1505,7 @@ class VideoConverter:
         # Prevents FFmpeg 7.x auto_scale insertion (see _build_hevc_command).
         vf_args = self._build_sw_vf_filter(
             "yuv420p10le",
-            framerate,
+            self._cfr_rate(framerate, video),
             encode_options=encode_options,
             video=video,
             deinterlace=self.config.deinterlace and bool(video and video.is_interlaced),
@@ -1513,14 +1524,9 @@ class VideoConverter:
             ]
         )
 
-        cmd.extend(["-fps_mode", "cfr"])
-        if framerate:
-            cmd.extend(["-r", framerate])
-        elif is_dv_source and video and video.frame_rate and video.frame_rate != "0/1":
-            # DV sources often lack a declared frame rate in stream headers;
-            # without an explicit -r, -fps_mode cfr's implicit fps filter falls
-            # back to 25 fps, causing duplicate frames and pipeline deadlock.
-            cmd.extend(["-r", video.frame_rate])
+        # The fps filter establishes CFR at the first video PTS. A second CFR
+        # pass at the encoder would pad from zero when audio starts earlier.
+        cmd.extend(["-fps_mode", "passthrough"])
 
         # Clear stale video stream tags from source MKV
         cmd.extend(self._clear_video_stream_tags())
@@ -1711,6 +1717,8 @@ class VideoConverter:
         video: VideoStream | None,
         reset_pts: bool = False,
         deinterlace: bool = False,
+        *,
+        framerate: str = "",
     ) -> str:
         """Build the SW filter chain run *before* hwupload for HW encoders.
 
@@ -1731,6 +1739,10 @@ class VideoConverter:
                 src_height = video.height if video else None
                 if src_height is None or src_height > target_height:
                     parts.append(f"scale=-2:{target_height}:flags=lanczos")
+
+        # Apply the same CFR filter as software encoders before GPU upload.
+        if framerate:
+            parts.append(f"fps=fps={framerate}")
 
         # PTS reset for DV sources — regenerate monotonic timestamps from the
         # decoded frame counter before the HW upload.  DV HEVC streams produce
@@ -1814,7 +1826,6 @@ class VideoConverter:
         if self.ffmpeg_threads > 0:
             cmd.extend(["-threads", str(self.ffmpeg_threads)])
 
-        is_dv_source = bool(video and video.is_dolby_vision)
         cmd.extend(["-err_detect", "ignore_err"])
 
         cmd.extend(
@@ -1842,6 +1853,7 @@ class VideoConverter:
                     encode_options,
                     video,
                     deinterlace=self.config.deinterlace and bool(video and video.is_interlaced),
+                    framerate=self._cfr_rate(framerate, video),
                 )
                 + ",hwupload=extra_hw_frames=64",
                 "-c:v:0",
@@ -1862,11 +1874,7 @@ class VideoConverter:
             # look_ahead (ICQ mode) is supported by hevc_qsv but not av1_qsv.
             cmd.extend(["-look_ahead", "1", "-look_ahead_depth", "40"])
 
-        cmd.extend(["-fps_mode", "cfr"])
-        if framerate:
-            cmd.extend(["-r", framerate])
-        elif is_dv_source and video and video.frame_rate and video.frame_rate != "0/1":
-            cmd.extend(["-r", video.frame_rate])
+        cmd.extend(["-fps_mode", "passthrough"])
 
         cmd.extend(self._sdr_color_args() if strip_hdr else self._build_color_args(video))
         self._append_copy_streams(cmd)
@@ -1985,7 +1993,6 @@ class VideoConverter:
         if self.ffmpeg_threads > 0:
             cmd.extend(["-threads", str(self.ffmpeg_threads)])
 
-        is_dv_source = bool(video and video.is_dolby_vision)
         cmd.extend(["-err_detect", "ignore_err"])
 
         cmd.extend(
@@ -2013,6 +2020,7 @@ class VideoConverter:
                     encode_options,
                     video,
                     deinterlace=self.config.deinterlace and bool(video and video.is_interlaced),
+                    framerate=self._cfr_rate(framerate, video),
                 )
                 + ",hwupload",
                 "-c:v:0",
@@ -2030,11 +2038,7 @@ class VideoConverter:
             if not is_10bit:
                 cmd.extend(["-profile:v", "main"])
 
-        cmd.extend(["-fps_mode", "cfr"])
-        if framerate:
-            cmd.extend(["-r", framerate])
-        elif is_dv_source and video and video.frame_rate and video.frame_rate != "0/1":
-            cmd.extend(["-r", video.frame_rate])
+        cmd.extend(["-fps_mode", "passthrough"])
 
         cmd.extend(self._sdr_color_args() if strip_hdr else self._build_color_args(video))
         self._append_copy_streams(cmd)
@@ -2089,7 +2093,6 @@ class VideoConverter:
         if self.ffmpeg_threads > 0:
             cmd.extend(["-threads", str(self.ffmpeg_threads)])
 
-        is_dv_source = bool(video and video.is_dolby_vision)
         cmd.extend(["-err_detect", "ignore_err"])
 
         cmd.extend(
@@ -2117,6 +2120,7 @@ class VideoConverter:
                     encode_options,
                     video,
                     deinterlace=self.config.deinterlace and bool(video and video.is_interlaced),
+                    framerate=self._cfr_rate(framerate, video),
                 )
                 + ",hwupload_cuda",
                 "-c:v:0",
@@ -2135,11 +2139,7 @@ class VideoConverter:
             else:
                 cmd.extend(["-profile:v", "main"])
 
-        cmd.extend(["-fps_mode", "cfr"])
-        if framerate:
-            cmd.extend(["-r", framerate])
-        elif is_dv_source and video and video.frame_rate and video.frame_rate != "0/1":
-            cmd.extend(["-r", video.frame_rate])
+        cmd.extend(["-fps_mode", "passthrough"])
 
         cmd.extend(self._sdr_color_args() if strip_hdr else self._build_color_args(video))
         self._append_copy_streams(cmd)
